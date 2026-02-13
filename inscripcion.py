@@ -388,66 +388,70 @@ class AppInscripcion(ctk.CTk):
 
     def agregar_fila_materia(self):
         if len(self.filas_materias) >= self.nromaterias:
-            self.log_box.insert("end", f"> Cupo mAximo de {self.nromaterias} alcanzado.\n")
+            self.log_box.insert("end", f"> Cupo máximo de {self.nromaterias} alcanzado.\n")
             return
 
         fila = ctk.CTkFrame(self.scroll_materias)
         fila.pack(pady=3, fill="x")
 
-        # --- DATOS DE LA MATERIA ---
-        ctk.CTkComboBox(fila, values=["Inscribir", "Cambiar"], width=90).pack(side="left", padx=2)
+        # --- 1. ACCIÓN (Inscribir / Cambiar) ---
+        combo_accion = ctk.CTkComboBox(fila, values=["Inscribir", "Cambiar"], width=90)
+        combo_accion.pack(side="left", padx=2)
+
+        # --- 2. MODALIDAD (Normal / Mesa) - NUEVO ---
+        # Este dato es vital para el selector 'attend' en el HTML de la UMSS
+        combo_modalidad = ctk.CTkComboBox(fila, values=["Normal", "Mesa"], width=85)
+        combo_modalidad.set("Normal") # Valor por defecto
+        combo_modalidad.pack(side="left", padx=2)
         
+        # --- 3. NOMBRE DE LA MATERIA ---
         if self.var_manual.get():
             materia_input = ctk.CTkEntry(fila, placeholder_text="Nombre Materia", width=160)
         else:
-            # --- LÓGICA DE CACHE ---
-            # Obtenemos la facultad seleccionada en el ComboBox superior del Dashboard
             fac_actual = self.combo_facultad.get()
-            # Sacamos las materias del diccionario local (Zero Latency)
             materias_disponibles = self.cache_materias.get(fac_actual, ["No hay datos"])
             materia_input = ctk.CTkComboBox(fila, values=materias_disponibles, width=160)
 
         materia_input.pack(side="left", padx=2)
 
+        # --- 4. GRUPOS (Gr / Pr) ---
         entry_gr = ctk.CTkEntry(fila, placeholder_text="Gr", width=35)
         entry_gr.pack(side="left", padx=2)
         entry_pr = ctk.CTkEntry(fila, placeholder_text="Pr", width=35)
         entry_pr.pack(side="left", padx=2)
 
-        # --- BOTONES DE ACCIoN (TEXTO) ---
-        # Llenar (Fase 1)
+        # --- BOTONES DE ACCIÓN ---
         btn_m_fill = ctk.CTkButton(fila, text="Llenar", width=55, fg_color="#1F6AA5", 
                                    command=lambda f=fila: self.ejecutar_fase1_fila(f))
         btn_m_fill.pack(side="left", padx=2)
 
-        # Entrar (Fase 2) - Desactivado por defecto
         btn_m_go = ctk.CTkButton(fila, text="Entrar", width=55, fg_color="#248232", state="disabled",
                                  command=lambda f=fila: self.ejecutar_fase2_fila(f))
         btn_m_go.pack(side="left", padx=2)
 
-        # OCR
         btn_ocr = ctk.CTkButton(fila, text="Auto OCR", width=70, fg_color="#E59110", 
                                 command=lambda f=fila: self.ejecutar_ocr_fila(f))
         btn_ocr.pack(side="left", padx=2)
 
-        # Cancelar - Desactivado por defecto
         btn_cancel = ctk.CTkButton(fila, text="Cancelar", width=65, fg_color="#555555", state="disabled",
                                    command=lambda f=fila: self.cancelar_proceso_fila(f))
         btn_cancel.pack(side="left", padx=2)
 
-        # Borrar
         btn_del = ctk.CTkButton(fila, text="Borrar", width=50, fg_color="#A51F1F", 
                                 command=lambda f=fila: self.eliminar_fila_materia(f))
         btn_del.pack(side="left", padx=2)
 
-        # Barra de progreso individual
         progreso_fila = ctk.CTkProgressBar(fila, width=80)
         progreso_fila.set(0)
         progreso_fila.pack(side="left", padx=10)
 
-        # DICCIONARIO DE CONTROL (Estandarizado a 'controles')
+        # --- DICCIONARIO DE CONTROL ACTUALIZADO ---
         fila.controles = {
+            "accion": combo_accion,
+            "modalidad": combo_modalidad, # <--- Guardamos la referencia para el motor
             "materia": materia_input,
+            "grupo": entry_gr,
+            "practica": entry_pr,
             "btn_llenar": btn_m_fill,
             "btn_entrar": btn_m_go,
             "btn_ocr": btn_ocr,
@@ -502,7 +506,6 @@ class AppInscripcion(ctk.CTk):
     def ejecutar_fase1_fila(self, fila):
         """Fase 1: Bloquea todo excepto Cancelar. Activa Entrar al finalizar."""
         c = fila.controles
-        # Bloqueos de seguridad
         c["btn_llenar"].configure(state="disabled")
         c["btn_ocr"].configure(state="disabled")
         c["btn_borrar"].configure(state="disabled")
@@ -515,30 +518,64 @@ class AppInscripcion(ctk.CTk):
                 # El motor abre el navegador y llena SIS/PASS/FECHA
                 driver = motor_inscripcion.iniciar_fase1_manual(self.datos_estudiante)
                 c["driver"] = driver
-                # Habilitamos Fase 2 y actualizamos progreso (Rojo)
+                
+                # Habilitamos Fase 2 y actualizamos progreso
                 self.after(0, lambda: c["btn_entrar"].configure(state="normal"))
                 self.after(0, lambda: self.actualizar_progreso_fila(fila, 0.3))
                 self.after(0, lambda: self.log_box.insert("end", "> Fase 1 OK. Ingresa el captcha.\n"))
+                
             except Exception as e:
+                # --- TRUCO TÉCNICO ---
+                # Convertimos el error a texto inmediatamente para "congelar" su valor
+                error_msg = str(e)
+                
                 self.after(0, lambda: self.cancelar_proceso_fila(fila))
-                self.after(0, lambda: self.log_box.insert("end", f"> Error Fase 1: {str(e)}\n"))
+                self.after(0, lambda: self.log_box.insert("end", f"> Error Fase 1: {error_msg}\n"))
 
         threading.Thread(target=tarea, daemon=True).start()
 
     def ejecutar_fase2_fila(self, fila):
-        """Fase 2: Ejecuta el login final. El driver ya existe desde Fase 1."""
-        c = fila.controles
+        """Fase 2: Procesa el login y la inscripción usando el control de la fila."""
+        c = fila.controles # 'c' ya tiene todos los widgets de esta fila
         c["btn_entrar"].configure(state="disabled")
         
+        # 1. Recuperamos códigos C1-C5 del Dashboard
+        codigos_val = [entry.get() for entry in self.codigos_inputs]
+        
+        # 2. Extraemos los datos USANDO EL DICCIONARIO 'c'
+        datos_materia = {
+            'nombre': c["materia"].get(),
+            'grupo': c["grupo"].get(),
+            'practica': c["practica"].get(),
+            'asistencia': c["modalidad"].get() # <--- ¡ESTA ES LA CORRECCIÓN!
+        }
+
         def tarea():
             try:
+                # Paso A: Clic en el login (stud_main.asp)
                 motor_inscripcion.iniciar_fase2_login(c["driver"])
-                # Progreso a Amarillo
-                self.after(0, lambda: self.actualizar_progreso_fila(fila, 0.6))
-                self.after(0, lambda: self.log_box.insert("end", "> Login enviado. Verificando...\n"))
-            except Exception as e:
-                self.after(0, lambda: self.log_box.insert("end", f"> Error Fase 2: {str(e)}\n"))
+                
+                # Paso B: Fase de códigos e inscripción real
+                self.after(0, lambda: self.log_box.insert("end", f"> Intentando inscribir: {datos_materia['nombre']}...\n"))
+                
+                exito, msg = motor_inscripcion.realizar_inscripcion_materia(
+                    c["driver"], datos_materia, codigos_val
+                )
 
+                if exito:
+                    self.after(0, lambda: self.actualizar_progreso_fila(fila, 1.0))
+                    self.after(0, lambda: self.log_box.insert("end", f"✓ ÉXITO: {datos_materia['nombre']} OK\n"))
+                else:
+                    error_msg = str(msg) # Evitamos el NameError capturando el texto aquí
+                    self.after(0, lambda: self.log_box.insert("end", f"X FALLO: {error_msg}\n"))
+                    self.after(0, lambda: self.limpiar_estado_fila(fila))
+
+            except Exception as e:
+                error_log = str(e)
+                self.after(0, lambda: self.log_box.insert("end", f"> Error en el motor: {error_log}\n"))
+                self.after(0, lambda: self.limpiar_estado_fila(fila))
+
+        import threading
         threading.Thread(target=tarea, daemon=True).start()
 
     def ejecutar_ocr_fila(self, fila):
