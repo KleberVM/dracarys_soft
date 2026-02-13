@@ -1,0 +1,4 @@
+.env
+captcha/*
+./.venv/*
+__pycache__/*

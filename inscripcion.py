@@ -1,0 +1,626 @@
+import os
+import customtkinter as ctk
+from tkinter import messagebox
+import requests
+from tendo import singleton
+import sys
+import json
+from dotenv import load_dotenv
+import motor_inscripcion
+import threading # Necesario para que la ventana no se congele
+import time
+
+try:
+    me = singleton.SingleInstance()
+except singleton.SingleInstanceException:
+    messagebox.showwarning("Dracarys - Instancia Activa", 
+                           "El sistema de inscripcion ya estA abierto.\n"
+                           "Solo se permite una sesion a la vez.")
+    sys.exit()
+
+# Configuracion de Conexion
+URL_LOGIN = os.getenv("URL_LOGIN")
+URL_INCREMENTAR = os.getenv("URL_INCREMENTAR")
+API_KEY = os.getenv("API_KEY")
+
+# Configuracion de apariencia
+ctk.set_appearance_mode("Dark")
+ctk.set_default_color_theme("blue")
+
+class AppInscripcion(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+
+        self.title("Dracarys")
+        self.geometry("1100x750")
+        
+        # Contenedor principal para cambiar entre Login y Dashboard
+        self.container = ctk.CTkFrame(self, fg_color="transparent")
+        self.container.pack(fill="both", expand=True)
+
+        # Iniciar en la pantalla de Login
+        self.show_login()
+
+    # ============================================================
+    # PANTALLA DE LOGIN
+    # ============================================================
+    def show_login(self):
+        # Limpiar contenedor
+        for widget in self.container.winfo_children():
+            widget.destroy()
+
+        self.frame_login = ctk.CTkFrame(self.container, width=400, height=450)
+        self.frame_login.place(relx=0.5, rely=0.5, anchor="center")
+
+        ctk.CTkLabel(self.frame_login, text="DRACARYS", font=("Roboto", 28, "bold"), text_color="#3B8ED0").pack(pady=(30, 10))
+        ctk.CTkLabel(self.frame_login, text="Ingresa tu Codigo SIS para continuar", font=("Roboto", 13)).pack(pady=(0, 20))
+
+        self.entry_login_sis = ctk.CTkEntry(self.frame_login, placeholder_text="Codigo SIS", width=250, height=40)
+        self.entry_login_sis.pack(pady=10)
+        
+        # Vinculamos la tecla Enter para loguear rApido
+        self.entry_login_sis.bind("<Return>", lambda e: self.verificar_acceso())
+
+        self.btn_ingresar = ctk.CTkButton(self.frame_login, text="Verificar Acceso", 
+                                          command=self.verificar_acceso, width=250, height=40)
+        self.btn_ingresar.pack(pady=20)
+
+        self.lbl_status = ctk.CTkLabel(self.frame_login, text="", text_color="red")
+        self.lbl_status.pack()
+
+    def verificar_acceso(self):
+        """Prepara la interfaz y lanza la peticion en un hilo separado"""
+        sis = self.entry_login_sis.get()
+        if not sis:
+            self.lbl_status.configure(text="Debes ingresar tu codigo SIS")
+            return
+
+        #Bloquear boton para evitar multiples clics
+        self.btn_ingresar.configure(state="disabled", text="Conectando...")
+        self.lbl_status.configure(text="Despertando servidor en Render...", text_color="cyan")
+
+        # Iniciar variables de control para el contador
+        self.peticion_activa = True
+        self.tiempo_restante = 45 # Render suele tardar esto en despertar
+        self.actualizar_contador()
+
+        # Lanzar la peticion real en un hilo secundario
+        headers = {"X-API-KEY": API_KEY, "Content-Type": "application/json"}
+        payload = {"sis": sis}
+        
+        hilo_api = threading.Thread(target=self.ejecutar_peticion_backend, args=(sis, headers, payload))
+        hilo_api.daemon = True # Se cierra si se cierra la app
+        hilo_api.start()
+
+    def actualizar_contador(self):
+        """Actualiza el texto del estado cada segundo"""
+        if self.peticion_activa and self.tiempo_restante > 0:
+            self.lbl_status.configure(text=f"Esperando respuesta... {self.tiempo_restante}s")
+            self.tiempo_restante -= 1
+            # Llamada recursiva cada 1000ms (1 segundo) usando el loop de Tkinter
+            self.after(1000, self.actualizar_contador)
+        elif self.tiempo_restante <= 0:
+            self.lbl_status.configure(text="El servidor esta tardando mas de lo comun...")
+
+    def ejecutar_peticion_backend(self, sis, headers, payload):
+        """Esta funcion corre en el hilo secundario para no congelar la UI"""
+        try:
+            # Peticion con timeout largo para darle tiempo a Render a despertar
+            response = requests.post(URL_LOGIN, headers=headers, json=payload, timeout=50)
+            data = response.json()
+
+            # Volver al hilo principal para actualizar la UI
+            self.after(0, lambda: self.procesar_respuesta_api(data, sis, headers))
+
+        except Exception as e:
+            self.after(0, lambda: self.finalizar_con_error(f"Error de conexion con el servidor vuelva a ingresar"))
+
+    def procesar_respuesta_api(self, data, sis, headers):
+        """Maneja el resultado final de la API en el hilo principal"""
+        self.peticion_activa = False # Detiene el contador
+        self.btn_ingresar.configure(state="normal", text="Verificar Acceso")
+
+        if data.get("success") and data.get("exists"):
+            user_data = data.get("usuario")
+            if not user_data.get("enabled"):
+                self.lbl_status.configure(text="Usuario deshabilitado en sistema", text_color="orange")
+                return
+
+            # Guardar datos para el dashboard
+            self.sis = user_data.get("sis")
+            self.nromaterias = user_data.get("nromaterias")
+            self.facultades = user_data.get("facultades")
+            self.headers_api = headers
+            # Obtener materias de la facultad 
+
+            self.cache_materias = {}
+
+            self.lbl_status.configure(text="Sincronizando materias...", text_color="blue")
+            self.cargar_datos_iniciales_y_avanzar(sis, headers)
+        else:
+            self.lbl_status.configure(text=data.get("message", "SIS no registrado"), text_color="red")
+
+    def cargar_datos_iniciales_y_avanzar(self, sis, headers):
+        """Hilo para descargar todas las materias antes de abrir el dashboard"""
+        def tarea():
+            try:
+                for fac in self.facultades:
+                    # Ahora esta función ya existe y actualizará el lbl_status
+                    self.log_box_login_update(f"Sincronizando: {fac}...")
+                    
+                    lista = self.obtener_materias_facultad_sync(fac, headers)
+                    
+                    # Guardamos en el diccionario local (cache)
+                    if isinstance(lista, list) and len(lista) > 0:
+                        self.cache_materias[fac] = sorted(lista)
+                    else:
+                        self.cache_materias[fac] = ["Error al cargar materias"]
+
+                # ÉXITO: Registramos intento y saltamos al Dashboard
+                self.after(0, lambda: self.registrar_intento_en_nube(sis, headers))
+                self.after(0, self.setup_main_dashboard)
+                
+            except Exception as e:
+                # Si algo falla en la red, avisamos al usuario
+                self.after(0, lambda: self.lbl_status.configure(
+                    text=f"Error de sincronización: {str(e)}", 
+                    text_color="red"
+                ))
+                self.after(0, lambda: self.btn_ingresar.configure(state="normal"))
+
+        # Iniciamos el hilo de carga
+        threading.Thread(target=tarea, daemon=True).start()
+
+    def log_box_login_update(self, mensaje):
+        """Actualiza el texto de estado en la pantalla de login de forma segura"""
+        # after(0, ...) asegura que el cambio ocurra en el hilo principal de la UI
+        self.after(0, lambda: self.lbl_status.configure(text=mensaje, text_color="blue"))
+
+    def finalizar_con_error(self, mensaje):
+        """Limpia el estado en caso de fallo"""
+        self.peticion_activa = False
+        self.btn_ingresar.configure(state="normal", text="Verificar Acceso")
+        self.lbl_status.configure(text=mensaje, text_color="red")
+
+
+    def registrar_intento_en_nube(self, sis, headers):
+        """Llama al endpoint de incrementar intentos cada vez que se inicia sesion"""
+        try:
+            payload = {"sis": sis}
+            # Hacemos el POST al endpoint de incrementar que creamos en Django
+            res = requests.post(URL_INCREMENTAR, headers=headers, json=payload, timeout=5)
+            
+            if res.json().get("success"):
+                print(f"> Intento registrado en DB. Total: {res.json().get('nrointentos')}")
+            else:
+                print("> No se pudo incrementar el intento en la nube.")
+        except Exception as e:
+            print(f"> Error de conexion con el servidor: {e}")
+
+    # ============================================================
+    # PANEL TÉCNICO (Dashboard Principal)
+    # ============================================================
+    def setup_main_dashboard(self):
+        # Limpiar el contenedor (quitar el login)
+        for widget in self.container.winfo_children():
+            widget.destroy()
+
+        # Frame principal del Dashboard
+        self.main_view = ctk.CTkFrame(self.container, fg_color="transparent")
+        self.main_view.pack(fill="both", expand=True)
+
+        # TiTULO PRINCIPAL
+        self.lbl_main = ctk.CTkLabel(self.main_view, text="Panel de Control - Inscripcion 2026", font=("Roboto", 22, "bold"))
+        self.lbl_main.pack(pady=(15, 10))
+
+        # ============================================================
+        # SECCIoN SUPERIOR: 3 COLUMNAS
+        # ============================================================
+        self.frame_top = ctk.CTkFrame(self.main_view)
+        self.frame_top.pack(pady=10, padx=20, fill="x")
+        
+        self.frame_top.grid_columnconfigure((0, 1, 2), weight=1)
+
+        # ------------------------------------------------------------
+        # COLUMNA 1: DATOS DEL ESTUDIANTE (BLOQUEADO)
+        # ------------------------------------------------------------
+        self.col_datos = ctk.CTkFrame(self.frame_top, fg_color="transparent")
+        self.col_datos.grid(row=0, column=0, sticky="nsew", padx=10, pady=10)
+
+        ctk.CTkLabel(self.col_datos, text="👤 Datos Estudiante", font=("Roboto", 15, "bold"), text_color="#3B8ED0").pack(anchor="w", pady=5)
+
+        # SIS Bloqueado (readonly)
+        self.entry_sis = ctk.CTkEntry(self.col_datos, placeholder_text="Codigo SIS")
+        self.entry_sis.insert(0, self.sis) # Insertamos el SIS guardado
+        self.entry_sis.configure(state="disabled") # Bloqueamos el input
+        self.entry_sis.pack(fill="x", pady=5)
+        
+        self.entry_pass = ctk.CTkEntry(self.col_datos, placeholder_text="Contraseña WebSIS", show="*")
+        self.entry_pass.pack(fill="x", pady=5)
+
+        # REINSTALACIoN DE FECHA DE NACIMIENTO
+        ctk.CTkLabel(self.col_datos, text="Fecha de Nacimiento:", font=("Roboto", 12)).pack(anchor="w", pady=(5,0))
+        self.frame_fecha = ctk.CTkFrame(self.col_datos, fg_color="transparent")
+        self.frame_fecha.pack(fill="x", pady=2)
+        
+        # IMPORTANTE: Usar valores con '0' a la izquierda para el WebSIS de la UMSS
+        self.combo_dia = ctk.CTkComboBox(self.frame_fecha, values=[f"{i:02d}" for i in range(1, 32)], width=60)
+        self.combo_dia.pack(side="left", padx=(0, 2))
+        
+        self.combo_mes = ctk.CTkComboBox(self.frame_fecha, values=[f"{i:02d}" for i in range(1, 13)], width=60)
+        self.combo_mes.pack(side="left", padx=2)
+        
+        self.combo_anio = ctk.CTkComboBox(self.frame_fecha, values=[str(i) for i in range(1980, 2011)], width=75)
+        self.combo_anio.pack(side="left", padx=2)
+
+        # ComboBox de Facultades (Cargado con el array de la API)
+        ctk.CTkLabel(self.col_datos, text="Facultad Asignada:", font=("Roboto", 12)).pack(anchor="w", pady=(5,0))
+        # Le asignamos el método 'actualizar_listas_por_facultad'
+        self.combo_facultad = ctk.CTkComboBox(
+            self.col_datos, 
+            values=self.facultades,
+            command=self.actualizar_listas_por_facultad 
+        )
+        self.combo_facultad.pack(fill="x", pady=2)
+
+        # ------------------------------------------------------------
+        # COLUMNA 2: CoDIGOS DE INSCRIPCION
+        # ------------------------------------------------------------
+        self.col_codigos = ctk.CTkFrame(self.frame_top, fg_color="transparent", border_width=1, border_color="#404040")
+        self.col_codigos.grid(row=0, column=1, sticky="nsew", padx=10, pady=10)
+        
+        ctk.CTkLabel(self.col_codigos, text="Codigos de Inscripcion", font=("Roboto", 15, "bold"), text_color="#3B8ED0").pack(pady=5)
+
+        self.codigos_inputs = []
+        for i in range(5):
+            f_cod = ctk.CTkFrame(self.col_codigos, fg_color="transparent")
+            f_cod.pack(fill="x", pady=3, padx=15)
+            ctk.CTkLabel(f_cod, text=f"C{i+1}:", width=30).pack(side="left")
+            entry = ctk.CTkEntry(f_cod, placeholder_text="---", justify="center")
+            entry.pack(side="left", fill="x", expand=True)
+            self.codigos_inputs.append(entry)
+
+        # ------------------------------------------------------------
+        # COLUMNA 3: CONTROLES TÉCNICOS
+        # ------------------------------------------------------------
+        self.col_tech = ctk.CTkFrame(self.frame_top, fg_color="transparent")
+        self.col_tech.grid(row=0, column=2, sticky="nsew", padx=10, pady=10)
+
+        ctk.CTkLabel(self.col_tech, text="🛠️ Controles Técnicos", font=("Roboto", 15, "bold"), text_color="#3B8ED0").pack(anchor="w", pady=5)
+
+        self.btn_test = ctk.CTkButton(self.col_tech, text="🧪 Probar Chrome", fg_color="#E59110", command=self.accion_test_chrome)
+        self.btn_test.pack(fill="x", pady=5)
+
+        self.var_manual = ctk.BooleanVar(value=False)
+        self.switch_manual = ctk.CTkSwitch(self.col_tech, text="Modo Manual", variable=self.var_manual, command=self.actualizar_modo_materias)
+        self.switch_manual.pack(pady=15, anchor="w")
+
+        self.log_box = ctk.CTkTextbox(self.col_tech, height=120, text_color="green", font=("Consolas", 11))
+        self.log_box.pack(fill="x", pady=5)
+        self.log_box.insert("0.0", f"> SIS {self.sis} Autenticado\n> Cupo: {self.nromaterias} materias\n")
+
+        # ============================================================
+        # SECCIoN INFERIOR: MATERIAS (LIMITE DINAMICO)
+        # ============================================================
+        self.frame_materias_header = ctk.CTkFrame(self.main_view, fg_color="transparent")
+        self.frame_materias_header.pack(fill="x", padx=20, pady=(10, 0))
+        
+        ctk.CTkLabel(self.frame_materias_header, text=" Lista de Materias", font=("Roboto", 18, "bold")).pack(side="left")
+        
+        # BARRA DE PROGRESO (SemAforo)
+        self.progress_bar = ctk.CTkProgressBar(self.frame_materias_header, width=250)
+        self.progress_bar.set(0)
+        self.progress_bar.pack(side="left", padx=20)
+
+        self.btn_add = ctk.CTkButton(self.frame_materias_header, text="+ Agregar", width=100, command=self.agregar_fila_materia)
+        self.btn_add.pack(side="right")
+
+        self.scroll_materias = ctk.CTkScrollableFrame(self.main_view, height=300)
+        self.scroll_materias.pack(pady=10, padx=20, fill="both", expand=True)
+
+        self.filas_materias = []
+        self.agregar_fila_materia()
+    # --- MÉTODOS DE SOPORTE PARA EL DASHBOARD ---
+
+    def accion_test_chrome(self):
+        """Lanza el motor de Selenium en un hilo para no congelar la ventana"""
+        self.log_box.insert("end", "> Iniciando motor en segundo plano...\n")
+        
+        if not hasattr(self, 'datos_estudiante') or self.datos_estudiante is None:
+            self.accion_guardar_bd()
+
+        # Lanzamos el motor en un hilo (Thread)
+        hilo_motor = threading.Thread(target=self.ejecutar_motor_hilo)
+        hilo_motor.daemon = True 
+        hilo_motor.start()
+
+    def ejecutar_motor_hilo(self):
+        """Esta funcion corre fuera del hilo principal"""
+        try:
+            # Llamamos al motor externo
+            self.accion_guardar_bd()
+            motor_inscripcion.abrir_navegador_umss(self.datos_estudiante)
+            
+            # Usamos after para actualizar el log de forma segura desde el hilo
+            self.after(0, lambda: self.log_box.insert("end", "> Motor finalizado con éxito.\n"))
+        except Exception as e:
+            error_msg = str(e)
+            self.after(0, lambda: self.log_box.insert("end", f"> Error en motor: {error_msg}\n"))
+        self.after(0, lambda: self.log_box.see("end"))
+
+    def accion_guardar_bd(self):
+        """
+        Captura SIS, Password y Fecha de Nacimiento para el motor de Selenium.
+        Estructura nueva: [SIS, Password, Dia, Mes, Anio]
+        """
+        # 1. Obtener datos de los widgets
+        password_websis = self.entry_pass.get()
+        dia = self.combo_dia.get()
+        mes = self.combo_mes.get()
+        anio = self.combo_anio.get()
+        
+        # 2. Array de Informacion del Estudiante (Sin Facultad)
+        self.datos_estudiante = [self.sis, password_websis, dia, mes, anio]
+
+        # 3. Array de Codigos de Inscripcion (Captcha)
+        self.codigos_inscripcion = [entry.get() for entry in self.codigos_inputs]
+
+        # Feedback visual en el Log con estilo técnico
+        self.log_box.insert("end", f"\n> [DATOS SINCRONIZADOS]")
+        self.log_box.insert("end", f"\n> SIS: {self.datos_estudiante[0]}")
+        self.log_box.insert("end", f"\n> Nacimiento: {dia}/{mes}/{anio}")
+        self.log_box.insert("end", f"\n> Captchas: {len(self.codigos_inscripcion)} detectados")
+        self.log_box.see("end")
+
+        # Esto saldrA en tu terminal (.venv)
+        print("Nuevo Array Estudiante:", self.datos_estudiante)
+
+    def actualizar_modo_materias(self):
+        """Redibuja dinAmicamente las materias al cambiar el switch manual"""
+        es_manual = self.var_manual.get()
+        self.log_box.insert("end", f"> Modo Manual: {'Activado' if es_manual else 'Desactivado'}\n")
+        
+        # Limpiamos el scroll y reiniciamos las filas para evitar conflictos de widgets
+        for fila in self.filas_materias:
+            fila.destroy()
+        self.filas_materias.clear()
+        self.agregar_fila_materia()
+
+    def agregar_fila_materia(self):
+        if len(self.filas_materias) >= self.nromaterias:
+            self.log_box.insert("end", f"> Cupo mAximo de {self.nromaterias} alcanzado.\n")
+            return
+
+        fila = ctk.CTkFrame(self.scroll_materias)
+        fila.pack(pady=3, fill="x")
+
+        # --- DATOS DE LA MATERIA ---
+        ctk.CTkComboBox(fila, values=["Inscribir", "Cambiar"], width=90).pack(side="left", padx=2)
+        
+        if self.var_manual.get():
+            materia_input = ctk.CTkEntry(fila, placeholder_text="Nombre Materia", width=160)
+        else:
+            # --- LÓGICA DE CACHE ---
+            # Obtenemos la facultad seleccionada en el ComboBox superior del Dashboard
+            fac_actual = self.combo_facultad.get()
+            # Sacamos las materias del diccionario local (Zero Latency)
+            materias_disponibles = self.cache_materias.get(fac_actual, ["No hay datos"])
+            materia_input = ctk.CTkComboBox(fila, values=materias_disponibles, width=160)
+
+        materia_input.pack(side="left", padx=2)
+
+        entry_gr = ctk.CTkEntry(fila, placeholder_text="Gr", width=35)
+        entry_gr.pack(side="left", padx=2)
+        entry_pr = ctk.CTkEntry(fila, placeholder_text="Pr", width=35)
+        entry_pr.pack(side="left", padx=2)
+
+        # --- BOTONES DE ACCIoN (TEXTO) ---
+        # Llenar (Fase 1)
+        btn_m_fill = ctk.CTkButton(fila, text="Llenar", width=55, fg_color="#1F6AA5", 
+                                   command=lambda f=fila: self.ejecutar_fase1_fila(f))
+        btn_m_fill.pack(side="left", padx=2)
+
+        # Entrar (Fase 2) - Desactivado por defecto
+        btn_m_go = ctk.CTkButton(fila, text="Entrar", width=55, fg_color="#248232", state="disabled",
+                                 command=lambda f=fila: self.ejecutar_fase2_fila(f))
+        btn_m_go.pack(side="left", padx=2)
+
+        # OCR
+        btn_ocr = ctk.CTkButton(fila, text="Auto OCR", width=70, fg_color="#E59110", 
+                                command=lambda f=fila: self.ejecutar_ocr_fila(f))
+        btn_ocr.pack(side="left", padx=2)
+
+        # Cancelar - Desactivado por defecto
+        btn_cancel = ctk.CTkButton(fila, text="Cancelar", width=65, fg_color="#555555", state="disabled",
+                                   command=lambda f=fila: self.cancelar_proceso_fila(f))
+        btn_cancel.pack(side="left", padx=2)
+
+        # Borrar
+        btn_del = ctk.CTkButton(fila, text="Borrar", width=50, fg_color="#A51F1F", 
+                                command=lambda f=fila: self.eliminar_fila_materia(f))
+        btn_del.pack(side="left", padx=2)
+
+        # Barra de progreso individual
+        progreso_fila = ctk.CTkProgressBar(fila, width=80)
+        progreso_fila.set(0)
+        progreso_fila.pack(side="left", padx=10)
+
+        # DICCIONARIO DE CONTROL (Estandarizado a 'controles')
+        fila.controles = {
+            "materia": materia_input,
+            "btn_llenar": btn_m_fill,
+            "btn_entrar": btn_m_go,
+            "btn_ocr": btn_ocr,
+            "btn_cancelar": btn_cancel,
+            "btn_borrar": btn_del,
+            "progreso": progreso_fila,
+            "driver": None
+        }
+
+        self.filas_materias.append(fila)
+
+    def eliminar_fila_materia(self, frame):
+        """Elimina la fila y cierra su driver si existe"""
+        # Acceso corregido al diccionario 'controles'
+        if frame.controles["driver"]:
+            try:
+                frame.controles["driver"].quit()
+            except:
+                pass
+        
+        frame.destroy()
+        if frame in self.filas_materias:
+            self.filas_materias.remove(frame)
+
+    def actualizar_progreso(self, valor):
+        self.progress_bar.set(valor)
+        if valor < 0.4: self.progress_bar.configure(progress_color="red")
+        elif valor < 0.8: self.progress_bar.configure(progress_color="yellow")
+        else: self.progress_bar.configure(progress_color="green")
+
+    def obtener_materias_facultad_sync(self, nombre_facultad, headers):
+        """Consulta la API y devuelve la lista de nombres ordenada"""
+        import requests
+        url = os.getenv("URL_MATERIAS_POR_NOMBRE")
+        try:
+            params = {'nombre': nombre_facultad}
+            response = requests.get(url, headers=headers, params=params, timeout=10)
+            res_data = response.json()
+            if res_data.get("success"):
+                # Obtenemos los nombres y los ORDENAMOS alfabéticamente
+                materias = [m['name'] for m in res_data.get("materias", [])]
+                return sorted(materias) # <--- Orden A-Z para facilitar el scroll
+        except Exception as e:
+            print(f"Error en {nombre_facultad}: {e}")
+        return ["Error al cargar"]
+
+
+    # ============================================================
+    # LoGICA DE ESTADOS Y EJECUCIoN POR FILA
+    # ============================================================
+
+    def ejecutar_fase1_fila(self, fila):
+        """Fase 1: Bloquea todo excepto Cancelar. Activa Entrar al finalizar."""
+        c = fila.controles
+        # Bloqueos de seguridad
+        c["btn_llenar"].configure(state="disabled")
+        c["btn_ocr"].configure(state="disabled")
+        c["btn_borrar"].configure(state="disabled")
+        c["btn_cancelar"].configure(state="normal")
+        
+        if not hasattr(self, 'datos_estudiante'): self.accion_guardar_bd()
+
+        def tarea():
+            try:
+                # El motor abre el navegador y llena SIS/PASS/FECHA
+                driver = motor_inscripcion.iniciar_fase1_manual(self.datos_estudiante)
+                c["driver"] = driver
+                # Habilitamos Fase 2 y actualizamos progreso (Rojo)
+                self.after(0, lambda: c["btn_entrar"].configure(state="normal"))
+                self.after(0, lambda: self.actualizar_progreso_fila(fila, 0.3))
+                self.after(0, lambda: self.log_box.insert("end", "> Fase 1 OK. Ingresa el captcha.\n"))
+            except Exception as e:
+                self.after(0, lambda: self.cancelar_proceso_fila(fila))
+                self.after(0, lambda: self.log_box.insert("end", f"> Error Fase 1: {str(e)}\n"))
+
+        threading.Thread(target=tarea, daemon=True).start()
+
+    def ejecutar_fase2_fila(self, fila):
+        """Fase 2: Ejecuta el login final. El driver ya existe desde Fase 1."""
+        c = fila.controles
+        c["btn_entrar"].configure(state="disabled")
+        
+        def tarea():
+            try:
+                motor_inscripcion.iniciar_fase2_login(c["driver"])
+                # Progreso a Amarillo
+                self.after(0, lambda: self.actualizar_progreso_fila(fila, 0.6))
+                self.after(0, lambda: self.log_box.insert("end", "> Login enviado. Verificando...\n"))
+            except Exception as e:
+                self.after(0, lambda: self.log_box.insert("end", f"> Error Fase 2: {str(e)}\n"))
+
+        threading.Thread(target=tarea, daemon=True).start()
+
+    def ejecutar_ocr_fila(self, fila):
+        """Modo OCR: Bloquea Fases 1 y 2, Borrar, y activa Cancelar."""
+        c = fila.controles
+        c["btn_llenar"].configure(state="disabled")
+        c["btn_entrar"].configure(state="disabled")
+        c["btn_ocr"].configure(state="disabled")
+        c["btn_borrar"].configure(state="disabled")
+        c["btn_cancelar"].configure(state="normal")
+        
+        if not hasattr(self, 'datos_estudiante'): self.accion_guardar_bd()
+
+        def tarea():
+            try:
+                # Login automAtico completo
+                driver = motor_inscripcion.abrir_navegador_umss(self.datos_estudiante)
+                c["driver"] = driver
+                # Progreso directo a Amarillo/Verde segun resultado
+                self.after(0, lambda: self.actualizar_progreso_fila(fila, 0.7))
+                self.after(0, lambda: self.log_box.insert("end", "> Auto-Login OCR completado.\n"))
+            except Exception as e:
+                self.after(0, lambda: self.cancelar_proceso_fila(fila))
+                self.after(0, lambda: self.log_box.insert("end", f"> Error OCR: {str(e)}\n"))
+
+        threading.Thread(target=tarea, daemon=True).start()
+
+    def cancelar_proceso_fila(self, fila):
+        """Cierra el navegador y restablece la interfaz al estado inicial."""
+        c = fila.controles
+        if c["driver"]:
+            try:
+                c["driver"].quit()
+                c["driver"] = None
+            except:
+                pass
+        self.limpiar_estado_fila(fila)
+        self.log_box.insert("end", "> Proceso detenido y controles desbloqueados.\n")
+
+    def limpiar_estado_fila(self, fila):
+        """Reset total de botones y progreso de la fila."""
+        c = fila.controles
+        c["btn_llenar"].configure(state="normal")
+        c["btn_entrar"].configure(state="disabled")
+        c["btn_ocr"].configure(state="normal")
+        c["btn_cancelar"].configure(state="disabled")
+        c["btn_borrar"].configure(state="normal")
+        c["progreso"].set(0)
+
+    def actualizar_progreso_fila(self, fila, valor):
+        """Actualiza la barra de la fila con colores tipo semAforo."""
+        p = fila.controles["progreso"]
+        p.set(valor)
+        if valor < 0.4: p.configure(progress_color="red")
+        elif valor < 0.8: p.configure(progress_color="yellow")
+        else: p.configure(progress_color="green")
+
+    def actualizar_listas_por_facultad(self, facultad_seleccionada):
+        """Refresca los ComboBox de todas las materias según la facultad elegida"""
+        self.log_box.insert("end", f"> Actualizando listas para: {facultad_seleccionada}\n")
+        
+        # 1. Obtener la nueva lista del cache local (Zero Latency)
+        nuevas_materias = self.cache_materias.get(facultad_seleccionada, ["No hay datos"])
+
+        # 2. Recorrer cada fila de materia activa
+        for fila in self.filas_materias:
+            # Recuperamos el widget que guarda la materia
+            materia_widget = fila.controles.get("materia")
+            
+            # Solo actualizamos si es un ComboBox (en modo manual es un Entry)
+            if isinstance(materia_widget, ctk.CTkComboBox):
+                materia_widget.configure(values=nuevas_materias)
+                
+                # Opcional: Resetear la selección al primer elemento de la nueva lista
+                if nuevas_materias:
+                    materia_widget.set(nuevas_materias[0])
+                else:
+                    materia_widget.set("Sin materias")
+
+        self.log_box.insert("end", f"> {len(self.filas_materias)} filas actualizadas.\n")
+
+
+if __name__ == "__main__":
+    app = AppInscripcion()
+    app.mainloop()
