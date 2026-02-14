@@ -4,7 +4,7 @@ from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import Select, WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import TimeoutException, NoSuchElementException, WebDriverException
+from selenium.common.exceptions import TimeoutException, NoSuchElementException, WebDriverException, NoAlertPresentException
 from webdriver_manager.chrome import ChromeDriverManager
 import requests
 import io
@@ -451,90 +451,104 @@ def procesar_cambio_grupo(driver, datos):
         return False
 
 def seleccionar_grupos(driver, grupo, practica, modo="Inscribir"):
-    """Selecciona los grupos en los dropdowns finales con búsqueda parcial"""
-    try:
-        wait = WebDriverWait(driver, 10)
-        
-        # Esperar a que aparezca el selector de grupo
-        select_element = wait.until(EC.presence_of_element_located((By.NAME, "grupo")))
-        select_gr = Select(select_element)
-        
-        # Lógica de selección flexible para Grupo Teórico
-        opcion_encontrada = False
-        grupo_str = str(grupo).strip()
-        
-        # 1. Intento exacto
+    """Selecciona los grupos en los dropdowns finales con búsqueda parcial y reintentos"""
+    intentos_seleccion = 0
+    max_intentos = 50 # Un número alto para permitir persistencia
+    
+    while intentos_seleccion < max_intentos:
+        intentos_seleccion += 1
         try:
-            select_gr.select_by_visible_text(grupo_str)
-            opcion_encontrada = True
-        except:
-            pass
+            wait = WebDriverWait(driver, 5)
             
-        # 2. Intento parcial (ej: "1 - ESCALERA" cuando buscamos "1")
-        if not opcion_encontrada:
+            # 1. Verificar si nos botó el sistema (URL de login o error)
+            curr_url = driver.current_url.lower()
+            if "serv_estudiantes.asp" in curr_url or "login" in curr_url:
+                logger.error("Sesión cerrada o redirigido al login. Se requiere reiniciar Fase 2.")
+                return False
+            
+            # 2. Buscar el selector de grupo
+            try:
+                select_element = wait.until(EC.presence_of_element_located((By.NAME, "grupo")))
+                select_gr = Select(select_element)
+            except (TimeoutException, NoSuchElementException):
+                logger.warning(f"Selector de grupo no encontrado (Intento {intentos_seleccion}). Recargando página...")
+                driver.refresh()
+                time.sleep(2)
+                continue
+
+            # 3. Lógica de selección flexible para Grupo Teórico
+            opcion_encontrada = False
+            grupo_str = str(grupo).strip()
+            
+            # Intento exacto y parcial
             for opt in select_gr.options:
                 texto_opt = opt.text.strip()
-                # Chequeamos si empieza con "1 -" o es "1 " o simplemente contiene "1" si es corto
-                if texto_opt.startswith(f"{grupo_str} -") or texto_opt.startswith(f"{grupo_str} "):
+                if texto_opt == grupo_str or texto_opt.startswith(f"{grupo_str} -") or texto_opt.startswith(f"{grupo_str} "):
                     select_gr.select_by_visible_text(texto_opt)
                     opcion_encontrada = True
                     break
-        
-        if not opcion_encontrada:
-            logger.error(f"No se encontró el grupo '{grupo}' en las opciones: {[o.text for o in select_gr.options]}")
-            return False
+            
+            if not opcion_encontrada:
+                logger.warning(f"Grupo '{grupo}' no disponible aún. (Intento {intentos_seleccion}). Recargando...")
+                driver.refresh()
+                time.sleep(1.5)
+                continue
 
-        # Seleccionar Grupo Práctica (si existe y se solicitó)
-        if practica:
-            practica_str = str(practica).strip()
-            # En Java usan rutaGrupoPractica, asumimos name="grupoPractica" o similar
-            try:
-                # Buscamos por nombre, si falla intentamos buscar cualquier segundo select
-                select_pr_elem = None
+            # 4. Seleccionar Grupo Práctica (si existe)
+            if practica:
+                practica_str = str(practica).strip()
                 try:
-                    select_pr_elem = driver.find_element(By.NAME, "grupoPractica")
-                except NoSuchElementException:
-                    # Fallback: buscar un segundo select en la tabla si existe
+                    # Buscamos el segundo select (práctica)
                     selects = driver.find_elements(By.TAG_NAME, "select")
-                    if len(selects) > 1:
-                        select_pr_elem = selects[1] # Asumimos que el segundo es práctica
-                
-                if select_pr_elem:
-                    select_pr = Select(select_pr_elem)
-                    opcion_pr_encontrada = False
+                    select_pr_elem = None
+                    for s in selects:
+                        if s.get_attribute("name") == "practica" or s.get_attribute("name") == "grupoPractica":
+                            select_pr_elem = s
+                            break
                     
-                    try:
-                        select_pr.select_by_visible_text(practica_str)
-                        opcion_pr_encontrada = True
-                    except:
-                        pass
-                    
-                    if not opcion_pr_encontrada:
+                    if not select_pr_elem and len(selects) > 1:
+                        select_pr_elem = selects[1] # Fallback al segundo select
+
+                    if select_pr_elem:
+                        select_pr = Select(select_pr_elem)
+                        encontrado_pr = False
                         for opt in select_pr.options:
-                            texto_opt = opt.text.strip()
-                            if texto_opt.startswith(f"{practica_str} -") or texto_opt.startswith(f"{practica_str} "):
-                                select_pr.select_by_visible_text(texto_opt)
-                                opcion_pr_encontrada = True
+                            if opt.text.strip() == practica_str or opt.text.strip().startswith(f"{practica_str} "):
+                                select_pr.select_by_visible_text(opt.text)
+                                encontrado_pr = True
                                 break
-                    
-                    if not opcion_pr_encontrada:
-                         logger.warning(f"No se encontró el grupo práctico '{practica}'.")
-                else:
-                    logger.info("No se encontró el selector de grupo práctico.")
+                        
+                        if not encontrado_pr:
+                            logger.warning(f"Práctica '{practica}' no disponible. Recargando...")
+                            driver.refresh()
+                            continue
+                except Exception as e:
+                    logger.warning(f"Error buscando práctica: {e}")
+
+            # 5. Click en el botón final (Inscribir/Modificar)
+            try:
+                id_btn = "idBtnInscribir" if modo == "Inscribir" else "idBtnModificar"
+                btn_final = wait.until(EC.element_to_be_clickable((By.ID, id_btn)))
+                btn_final.click()
+                
+                # 6. MANEJO DE ALERTAS DE CONFIRMACIÓN (Browser Dialogs)
+                time.sleep(0.5)
+                try:
+                    alert = driver.switch_to.alert
+                    logger.info(f"Alerta detectada: {alert.text}. Aceptando...")
+                    alert.accept()
+                except NoAlertPresentException:
+                    pass # No hay alerta, todo bien
+                
+                logger.info(f"Proceso de {modo} finalizado exitosamente.")
+                return True
 
             except Exception as e:
-                logger.warning(f"Error al intentar seleccionar práctica: {e}")
+                logger.error(f"Error al hacer click final: {e}")
+                return False
 
-        # Click final en Inscribir / Modificar
-        # En Java: rutaBotonModificar vs rutaBotonInsMateria
-        # Usamos los IDs estándar que suele usar Websis
-        boton_id = "idBtnAnadir" if modo == "Inscribir" else "idBtnModificar"
-        
-        btn_final = wait.until(EC.element_to_be_clickable((By.ID, boton_id)))
-        btn_final.click()
-        
-        logger.info(f"Operación {modo} completada con éxito para grupo {grupo}.")
-        return True
-    except Exception as e:
-        logger.error(f"Error en seleccionar_grupos: {e}")
-        return False
+        except Exception as e:
+            logger.error(f"Error en bucle de selección: {e}")
+            time.sleep(2)
+            
+    return False
