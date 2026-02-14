@@ -551,21 +551,44 @@ class AppInscripcion(ctk.CTk):
 
         def tarea():
             try:
+                # Incluir datos de login para el motor en caso de re-llenado
+                datos_materia["sis"] = self.datos_estudiante[0]
+                datos_materia["password"] = self.datos_estudiante[1]
+                datos_materia["dia"] = self.datos_estudiante[2]
+                datos_materia["mes"] = self.datos_estudiante[3]
+                datos_materia["anio"] = self.datos_estudiante[4]
+
                 # Llamada al motor con la lógica completa de inscripción
-                exito = motor_inscripcion.iniciar_fase2_inscripcion(
+                resultado = motor_inscripcion.iniciar_fase2_inscripcion(
                     c["driver"], 
                     datos_materia, 
                     self.codigos_inscripcion
                 )
                 
-                if exito:
+                if resultado == True:
                     self.after(0, lambda: self.actualizar_progreso_fila(fila, 1.0))
-                    self.after(0, lambda: self.log_box.insert("end", f"> Inscripción exitosa: {datos_materia['materia']}\n"))
+                    self.after(0, lambda: self.log_box.insert("end", f"> ¡ÉXITO TOTAL!: {datos_materia['materia']}\n"))
+                    # Mostrar mensaje visual de éxito en la fila si es posible o simplemente color verde
+                elif resultado == "REINICIAR_FASE2":
+                    self.after(0, lambda: c["btn_entrar"].configure(state="normal"))
+                    self.after(0, lambda: self.actualizar_progreso_fila(fila, 0.3))
+                    self.after(0, lambda: self.log_box.insert("end", "> Sesión perdida. Datos rellenados, pon el captcha y dale a 'Entrar'.\n"))
+                elif resultado == "REINICIAR_NAV" or resultado == "ERROR_CONEXION":
+                    # Si hay error de conexión o servidor, resetear para poder usar Fase 1 (Llenar)
+                    self.after(0, lambda: self.cancelar_proceso_fila(fila))
+                    motivo = "Error de conexión (WinError 10061)" if resultado == "ERROR_CONEXION" else "Error de servidor"
+                    self.after(0, lambda: self.log_box.insert("end", f"> {motivo}. Navegador cerrado, inicia de nuevo con 'Llenar'.\n"))
                 else:
                     self.after(0, lambda: self.actualizar_progreso_fila(fila, 0.6))
                     self.after(0, lambda: self.log_box.insert("end", f"> Fallo en inscripción de {datos_materia['materia']}. Revisa el navegador.\n"))
             except Exception as e:
-                self.after(0, lambda: self.log_box.insert("end", f"> Error Fase 2: {str(e)}\n"))
+                # Verificar si el error es por navegador cerrado manualmente
+                msg = str(e).lower()
+                if "invalid session id" in msg or "no such window" in msg:
+                    self.after(0, lambda: self.cancelar_proceso_fila(fila))
+                    self.after(0, lambda: self.log_box.insert("end", "> Navegador cerrado por el usuario. Proceso cancelado.\n"))
+                else:
+                    self.after(0, lambda: self.log_box.insert("end", f"> Error Fase 2: {str(e)}\n"))
 
         threading.Thread(target=tarea, daemon=True).start()
 

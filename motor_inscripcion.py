@@ -29,72 +29,83 @@ URL_INSCRITAS = "https://websis.umss.edu.bo/stud_inscripcion.asp?codSer=STUD&idC
 URL_CODIGOS = "https://websis.umss.edu.bo/stud_loginInscripcion.asp?codser=STUD&idcat=39"
 
 def abrir_navegador_umss(datos):
-    """
-    Inicia Chrome y reintenta el login si el captcha falla.
-    Estructura datos: [SIS, Pass, Dia, Mes, Anio]
-    """
-    chrome_options = Options()
-    chrome_options.add_argument("--incognito")
-    chrome_options.add_argument("--start-maximized")
-    chrome_options.page_load_strategy = 'normal' 
+    """Login automático completo con OCR y reintentos infinitos ante errores de servidor"""
+    intentos_max = 50 
+    options = Options()
+    options.add_argument("--incognito")
+    options.page_load_strategy = 'eager'
     
-    try:
-        service = Service(ChromeDriverManager().install())
-        driver = webdriver.Chrome(service=service, options=chrome_options)
-        
-        intentos_max = 3
-        intento_actual = 0
-        logueado = False
+    while True: # Bucle infinito de reinicio de navegador ante errores críticos
+        try:
+            driver = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
+            driver.get(URL_WEBSIS)
+            
+            logueado = False
+            intento_actual = 0
+            
+            while intento_actual < intentos_max and not logueado:
+                # Verificar error de servidor inmediatamente
+                if "error occurred on the server" in driver.page_source.lower():
+                    logger.error("Error de servidor detectado en login. Reiniciando navegador...")
+                    driver.quit()
+                    break # Sale al bucle de reintento de navegador
 
-        driver.get(URL_WEBSIS)
-        
-        while intento_actual < intentos_max and not logueado:
-            intento_actual += 1
-            logger.info(f"Intento de Login #{intento_actual}...")
+                intento_actual += 1
+                logger.info(f"Intento de Login OCR #{intento_actual}...")
 
-            wait = WebDriverWait(driver, 10)
-            sis_input = wait.until(EC.element_to_be_clickable((By.ID, "idCuenta")))
-            
-            sis_input.clear()
-            sis_input.send_keys(datos[0])
-            
-            pass_input = driver.find_element(By.ID, "idContrasena")
-            pass_input.clear()
-            pass_input.send_keys(datos[1])
-            
-            Select(driver.find_element(By.ID, "idDia")).select_by_value(datos[2])
-            Select(driver.find_element(By.ID, "idMes")).select_by_value(datos[3])
-            Select(driver.find_element(By.ID, "idAnio")).select_by_value(datos[4])
+                try:
+                    wait = WebDriverWait(driver, 10)
+                    sis_input = wait.until(EC.element_to_be_clickable((By.ID, "idCuenta")))
+                    
+                    sis_input.clear()
+                    sis_input.send_keys(datos[0])
+                    
+                    pass_input = driver.find_element(By.ID, "idContrasena")
+                    pass_input.clear()
+                    pass_input.send_keys(datos[1])
+                    
+                    Select(driver.find_element(By.ID, "idDia")).select_by_value(datos[2])
+                    Select(driver.find_element(By.ID, "idMes")).select_by_value(datos[3])
+                    Select(driver.find_element(By.ID, "idAnio")).select_by_value(datos[4])
 
-            captcha_element = wait.until(EC.visibility_of_element_located((By.XPATH, "//img[@alt='imagen']")))
-            img_bytes = captcha_element.screenshot_as_png
-            
-            codigo_ocr = leer_ocr_api(img_bytes)
-            logger.info(f"OCR detectó: {codigo_ocr}")
+                    captcha_element = wait.until(EC.visibility_of_element_located((By.XPATH, "//img[@alt='imagen']")))
+                    img_bytes = captcha_element.screenshot_as_png
+                    
+                    codigo_ocr = leer_ocr_api(img_bytes)
+                    logger.info(f"OCR detectó: {codigo_ocr}")
 
-            input_captcha = driver.find_element(By.ID, "idCodigo")
-            input_captcha.clear()
-            input_captcha.send_keys(codigo_ocr)
-            
-            driver.find_element(By.ID, "idBtnSubmit").click()
-            
-            time.sleep(2)
-            
-            errores = driver.find_elements(By.XPATH, "//*[contains(text(), 'incorrecto')]")
-            if len(errores) > 0:
-                logger.warning("Captcha incorrecto. Reintentando...")
-            else:
-                logger.info("Login exitoso o avanzando.")
-                logueado = True
+                    input_captcha = driver.find_element(By.ID, "idCodigo")
+                    input_captcha.clear()
+                    input_captcha.send_keys(codigo_ocr)
+                    
+                    driver.find_element(By.ID, "idBtnSubmit").click()
+                    
+                    time.sleep(2)
+                    
+                    # Verificar si seguimos en login
+                    if "serv_estudiantes.asp" not in driver.current_url.lower():
+                        logger.info("Login exitoso (cambio de URL).")
+                        logueado = True
+                        return driver # Éxito total
+                    
+                    errores = driver.find_elements(By.XPATH, "//*[contains(text(), 'incorrecto')]")
+                    if len(errores) > 0:
+                        logger.warning("Captcha incorrecto. Reintentando...")
+                    else:
+                        # Si no hay mensaje de error pero seguimos en login, quizás fue saturación
+                        logger.warning("Seguimos en login sin error aparente. Reintentando...")
+                        driver.refresh()
+                
+                except Exception as e:
+                    logger.warning(f"Error durante intento de login: {e}")
+                    driver.refresh()
+                    time.sleep(1)
 
-        if not logueado:
-            logger.error(f"Se agotaron los {intentos_max} intentos de login.")
-        
-        return driver
-
-    except Exception as e:
-        logger.error(f"Error crítico en abrir_navegador_umss: {e}")
-        return None
+        except Exception as e:
+            logger.error(f"Error crítico en navegador OCR: {e}. Reintentando en 5s...")
+            try: driver.quit()
+            except: pass
+            time.sleep(5)
 
 def leer_ocr_api(img_bytes):
     try:
@@ -133,6 +144,44 @@ def iniciar_fase1_manual(datos):
         logger.error(f"Error en Fase 1: {e}")
         raise e
 
+def rellenar_login_y_esperar(driver, datos):
+    """Detecta si estamos en login o error crítico, rellena y avisa para que el usuario ponga el captcha"""
+    try:
+        curr_url = driver.current_url.lower()
+        page_source = driver.page_source.lower()
+        
+        # 1. Detectar error de servidor "An error occurred on the server"
+        if "error occurred on the server" in page_source or "contact the system administrator" in page_source:
+            logger.error("Error crítico del servidor detectado. Reiniciando navegador...")
+            return "REINICIAR"
+
+        # 2. Detectar si estamos en la página de login principal
+        if "serv_estudiantes.asp" in curr_url:
+            logger.info("Detectada página de login. Rellenando datos básicos...")
+            wait = WebDriverWait(driver, 5)
+            
+            # Esperar a que los campos estén disponibles
+            sis_input = wait.until(EC.element_to_be_clickable((By.ID, "idCuenta")))
+            sis_input.clear()
+            sis_input.send_keys(datos["sis"])
+            
+            pass_input = driver.find_element(By.ID, "idContrasena")
+            pass_input.clear()
+            pass_input.send_keys(datos["password"])
+            
+            # Rellenar fecha de nacimiento
+            Select(driver.find_element(By.ID, "idDia")).select_by_value(datos["dia"])
+            Select(driver.find_element(By.ID, "idMes")).select_by_value(datos["mes"])
+            Select(driver.find_element(By.ID, "idAnio")).select_by_value(datos["anio"])
+            
+            logger.info("Datos de login rellenados. Esperando captcha del usuario y clic en Fase 2.")
+            return "LOGIN_RELLENADO"
+            
+        return "OK"
+    except Exception as e:
+        logger.error(f"Error en rellenar_login_y_esperar: {e}")
+        return "ERROR"
+
 def iniciar_fase2_inscripcion(driver, datos_materia, codigos_inscripcion):
     """
     Fase 2 completa: Login final -> Manejo de Códigos -> Inscripción de Materia
@@ -169,6 +218,17 @@ def iniciar_fase2_inscripcion(driver, datos_materia, codigos_inscripcion):
 
                 # CASO 1: Seguimos en Login
                 if "serv_estudiantes.asp" in current_url:
+                    # Rellenar automáticamente si estamos aquí
+                    status_login = rellenar_login_y_esperar(driver, {
+                        "sis": datos_materia.get("sis", ""),
+                        "password": datos_materia.get("password", ""),
+                        "dia": datos_materia.get("dia", ""),
+                        "mes": datos_materia.get("mes", ""),
+                        "anio": datos_materia.get("anio", "")
+                    })
+                    if status_login == "LOGIN_RELLENADO":
+                        return "REINICIAR_FASE2"
+                    
                     # Verificar si hay mensaje de error (captcha incorrecto)
                     if "incorrecto" in driver.page_source.lower():
                         logger.error("Captcha incorrecto detectado. Abortando Fase 2.")
@@ -192,20 +252,52 @@ def iniciar_fase2_inscripcion(driver, datos_materia, codigos_inscripcion):
                         # Si falló (ej: no encontró inputs), esperar y reintentar
                         time.sleep(2)
 
-                # CASO 3: Adición de Materias (Oferta)
-                elif "AnadirMaterias" in current_url:
-                    logger.info("Sistema abierto (Oferta). Procediendo.")
-                    apertura = True
-                    break
+                # CASO 3: Estamos en Oferta o Inscritas (pero quizás no se ve el botón aún)
+                elif "AnadirMaterias" in current_url or "inscripcion" in current_url:
+                    # Verificar salud de la conexión antes de proceder
+                    try:
+                        driver.current_url
+                    except Exception as e:
+                        logger.error(f"Conexión perdida en Oferta/Inscritas: {e}")
+                        return "ERROR_CONEXION"
 
-                # CASO 4: Materias Inscritas
-                elif "inscripcion" in current_url:
-                    logger.info("Sistema abierto (Inscritas). Procediendo.")
-                    apertura = True
-                    break
+                    # Si estamos aquí pero algo falló antes, intentamos recargar para limpiar errores de JS o saturación
+                    if intentos_apertura % 5 == 0:
+                        logger.info("Recarga preventiva para asegurar sincronización...")
+                        driver.refresh()
+                        time.sleep(2)
 
-                # CASO 5: Otra URL o Error
+                    if datos_materia["modo"] == "Inscribir":
+                        exito = procesar_inscripcion_materia(driver, datos_materia)
+                    else:
+                        exito = procesar_cambio_grupo(driver, datos_materia)
+                    
+                    if exito == "REINICIAR_FASE2":
+                        return "REINICIAR_FASE2"
+                    if exito == "ERROR_CONEXION":
+                        return "ERROR_CONEXION"
+                    return exito
+
+                # CASO 5: Error del Servidor o Mensaje Crítico
+                elif "error occurred on the server" in driver.page_source.lower() or "contact the system administrator" in driver.page_source.lower():
+                    logger.error("Error crítico del servidor detectado. Reiniciando navegador...")
+                    driver.quit()
+                    return "REINICIAR_NAV"
+                
                 else:
+                    # Detectar otros estados de login o URL desconocida
+                    status_login = rellenar_login_y_esperar(driver, {
+                        "sis": datos_materia.get("sis", ""),
+                        "password": datos_materia.get("password", ""),
+                        "dia": datos_materia.get("dia", ""),
+                        "mes": datos_materia.get("mes", ""),
+                        "anio": datos_materia.get("anio", "")
+                    })
+                    
+                    if status_login == "LOGIN_RELLENADO":
+                        # El usuario debe poner el captcha y volver a darle a Fase 2
+                        return "REINICIAR_FASE2"
+
                     logger.warning("URL desconocida. Reintentando navegación a Códigos...")
                     driver.get(URL_CODIGOS)
                     time.sleep(2)
@@ -453,18 +545,25 @@ def procesar_cambio_grupo(driver, datos):
 def seleccionar_grupos(driver, grupo, practica, modo="Inscribir"):
     """Selecciona los grupos en los dropdowns finales con búsqueda parcial y reintentos"""
     intentos_seleccion = 0
-    max_intentos = 50 # Un número alto para permitir persistencia
+    max_intentos = 100 # Aumentamos el límite de intentos para mayor persistencia
     
     while intentos_seleccion < max_intentos:
         intentos_seleccion += 1
         try:
+            # Verificación de conexión básica antes de empezar el intento
+            try:
+                driver.current_url
+            except Exception as e:
+                logger.error(f"Error de conexión con el navegador: {e}")
+                return "ERROR_CONEXION"
+
             wait = WebDriverWait(driver, 5)
             
             # 1. Verificar si nos botó el sistema (URL de login o error)
             curr_url = driver.current_url.lower()
             if "serv_estudiantes.asp" in curr_url or "login" in curr_url:
                 logger.error("Sesión cerrada o redirigido al login. Se requiere reiniciar Fase 2.")
-                return False
+                return "REINICIAR_FASE2"
             
             # 2. Buscar el selector de grupo
             try:
@@ -481,9 +580,15 @@ def seleccionar_grupos(driver, grupo, practica, modo="Inscribir"):
             grupo_str = str(grupo).strip()
             
             # Intento exacto y parcial
+            logger.info(f"Buscando grupo '{grupo_str}' en las opciones disponibles...")
+            opciones_texto = [opt.text.strip() for opt in select_gr.options]
+            logger.info(f"Opciones encontradas: {opciones_texto}")
+
             for opt in select_gr.options:
                 texto_opt = opt.text.strip()
+                # Coincidencia exacta o empieza con "X -" o "X "
                 if texto_opt == grupo_str or texto_opt.startswith(f"{grupo_str} -") or texto_opt.startswith(f"{grupo_str} "):
+                    logger.info(f"Grupo coincidente encontrado: '{texto_opt}'. Seleccionando...")
                     select_gr.select_by_visible_text(texto_opt)
                     opcion_encontrada = True
                     break
@@ -545,10 +650,18 @@ def seleccionar_grupos(driver, grupo, practica, modo="Inscribir"):
 
             except Exception as e:
                 logger.error(f"Error al hacer click final: {e}")
-                return False
+                # Si falló el clic pero seguimos en la página, recargamos
+                driver.refresh()
+                continue
 
         except Exception as e:
+            msg = str(e).lower()
+            if "connection" in msg or "10061" in msg or "invalid session" in msg:
+                logger.error(f"Error crítico de conexión: {e}")
+                return "ERROR_CONEXION"
+            
             logger.error(f"Error en bucle de selección: {e}")
             time.sleep(2)
+            driver.refresh()
             
     return False
