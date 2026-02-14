@@ -395,19 +395,22 @@ class AppInscripcion(ctk.CTk):
         fila.pack(pady=3, fill="x")
 
         # --- DATOS DE LA MATERIA ---
-        ctk.CTkComboBox(fila, values=["Inscribir", "Cambiar"], width=90).pack(side="left", padx=2)
+        combo_modo = ctk.CTkComboBox(fila, values=["Inscribir", "Cambiar"], width=90)
+        combo_modo.pack(side="left", padx=2)
         
         if self.var_manual.get():
             materia_input = ctk.CTkEntry(fila, placeholder_text="Nombre Materia", width=160)
         else:
             # --- LÓGICA DE CACHE ---
-            # Obtenemos la facultad seleccionada en el ComboBox superior del Dashboard
             fac_actual = self.combo_facultad.get()
-            # Sacamos las materias del diccionario local (Zero Latency)
             materias_disponibles = self.cache_materias.get(fac_actual, ["No hay datos"])
             materia_input = ctk.CTkComboBox(fila, values=materias_disponibles, width=160)
 
         materia_input.pack(side="left", padx=2)
+
+        # Nueva opción de Modalidad (Normal/Mesa)
+        combo_modalidad = ctk.CTkComboBox(fila, values=["Normal", "Mesa"], width=85)
+        combo_modalidad.pack(side="left", padx=2)
 
         entry_gr = ctk.CTkEntry(fila, placeholder_text="Gr", width=35)
         entry_gr.pack(side="left", padx=2)
@@ -447,7 +450,11 @@ class AppInscripcion(ctk.CTk):
 
         # DICCIONARIO DE CONTROL (Estandarizado a 'controles')
         fila.controles = {
+            "modo": combo_modo,
             "materia": materia_input,
+            "modalidad": combo_modalidad,
+            "grupo": entry_gr,
+            "practica": entry_pr,
             "btn_llenar": btn_m_fill,
             "btn_entrar": btn_m_go,
             "btn_ocr": btn_ocr,
@@ -526,16 +533,37 @@ class AppInscripcion(ctk.CTk):
         threading.Thread(target=tarea, daemon=True).start()
 
     def ejecutar_fase2_fila(self, fila):
-        """Fase 2: Ejecuta el login final. El driver ya existe desde Fase 1."""
+        """Fase 2: Ejecuta el login final y procede a la inscripción. El driver ya existe desde Fase 1."""
         c = fila.controles
         c["btn_entrar"].configure(state="disabled")
         
+        # Recolectar datos de la materia para esta fila
+        datos_materia = {
+            "modo": c["modo"].get(),
+            "materia": c["materia"].get(),
+            "modalidad": c["modalidad"].get(),
+            "grupo": c["grupo"].get(),
+            "practica": c["practica"].get()
+        }
+
+        # Asegurarse de que los códigos de inscripción estén actualizados
+        self.codigos_inscripcion = [entry.get() for entry in self.codigos_inputs]
+
         def tarea():
             try:
-                motor_inscripcion.iniciar_fase2_login(c["driver"])
-                # Progreso a Amarillo
-                self.after(0, lambda: self.actualizar_progreso_fila(fila, 0.6))
-                self.after(0, lambda: self.log_box.insert("end", "> Login enviado. Verificando...\n"))
+                # Llamada al motor con la lógica completa de inscripción
+                exito = motor_inscripcion.iniciar_fase2_inscripcion(
+                    c["driver"], 
+                    datos_materia, 
+                    self.codigos_inscripcion
+                )
+                
+                if exito:
+                    self.after(0, lambda: self.actualizar_progreso_fila(fila, 1.0))
+                    self.after(0, lambda: self.log_box.insert("end", f"> Inscripción exitosa: {datos_materia['materia']}\n"))
+                else:
+                    self.after(0, lambda: self.actualizar_progreso_fila(fila, 0.6))
+                    self.after(0, lambda: self.log_box.insert("end", f"> Fallo en inscripción de {datos_materia['materia']}. Revisa el navegador.\n"))
             except Exception as e:
                 self.after(0, lambda: self.log_box.insert("end", f"> Error Fase 2: {str(e)}\n"))
 
@@ -552,14 +580,38 @@ class AppInscripcion(ctk.CTk):
         
         if not hasattr(self, 'datos_estudiante'): self.accion_guardar_bd()
 
+        # Recolectar datos de la materia
+        datos_materia = {
+            "modo": c["modo"].get(),
+            "materia": c["materia"].get(),
+            "modalidad": c["modalidad"].get(),
+            "grupo": c["grupo"].get(),
+            "practica": c["practica"].get()
+        }
+
         def tarea():
             try:
-                # Login automAtico completo
+                # Login automático completo + Inscripción
                 driver = motor_inscripcion.abrir_navegador_umss(self.datos_estudiante)
                 c["driver"] = driver
-                # Progreso directo a Amarillo/Verde segun resultado
-                self.after(0, lambda: self.actualizar_progreso_fila(fila, 0.7))
-                self.after(0, lambda: self.log_box.insert("end", "> Auto-Login OCR completado.\n"))
+                
+                # Una vez logueado con OCR, procedemos a la inscripción (Fase 2)
+                # En modo OCR, asumimos que los códigos manuales no son necesarios 
+                # o se manejan de forma distinta, pero por consistencia los pasamos
+                self.codigos_inscripcion = [entry.get() for entry in self.codigos_inputs]
+                
+                exito = motor_inscripcion.iniciar_fase2_inscripcion(
+                    driver, 
+                    datos_materia, 
+                    self.codigos_inscripcion
+                )
+
+                if exito:
+                    self.after(0, lambda: self.actualizar_progreso_fila(fila, 1.0))
+                    self.after(0, lambda: self.log_box.insert("end", f"> OCR + Inscripción OK: {datos_materia['materia']}\n"))
+                else:
+                    self.after(0, lambda: self.actualizar_progreso_fila(fila, 0.7))
+                    self.after(0, lambda: self.log_box.insert("end", f"> OCR OK, pero falló inscripción de {datos_materia['materia']}.\n"))
             except Exception as e:
                 self.after(0, lambda: self.cancelar_proceso_fila(fila))
                 self.after(0, lambda: self.log_box.insert("end", f"> Error OCR: {str(e)}\n"))
