@@ -1,6 +1,6 @@
 .env
 captcha/*
-./.venv/*
+.venv/*
 __pycache__/*
 Inscripcion.java
 motor_inscripcion.log
