@@ -1,5 +1,6 @@
 import io
 import logging
+import shutil
 import threading
 import time
 
@@ -42,18 +43,54 @@ def abrir_navegador_umss(datos, codigos_inscripcion=None):
     Estructura datos: [SIS, Pass, Dia, Mes, Anio]
     codigos_inscripcion: lista de códigos (opcional)
     """
+    logger.info("Iniciando configuracion de Chrome...")
+
     chrome_options = Options()
     chrome_options.add_argument("--incognito")
     chrome_options.add_argument("--start-maximized")
+    chrome_options.add_argument("--disable-dev-shm-usage")
+    chrome_options.add_argument("--no-sandbox")
     chrome_options.page_load_strategy = "normal"
 
+    driver = None
     try:
-        service = Service(ChromeDriverManager().install())
-        driver = webdriver.Chrome(service=service, options=chrome_options)
+        logger.info("Buscando ChromeDriver...")
+        import shutil
+
+        # Primero buscar en el sistema
+        chromedriver_path = shutil.which("chromedriver")
+
+        if chromedriver_path:
+            logger.info(f"ChromeDriver encontrado en: {chromedriver_path}")
+            service = Service(chromedriver_path)
+        else:
+            # Solo si no existe, descargarlo
+            logger.info("ChromeDriver no encontrado. Descargando...")
+            try:
+                service = Service(ChromeDriverManager().install())
+                logger.info(
+                    "ChromeDriver descargado. Las proximas ejecuciones seran rapidas."
+                )
+            except Exception as e:
+                logger.warning(f"Error al instalar ChromeDriver: {e}")
+                service = None
+
+        logger.info("Iniciando navegador Chrome...")
+        try:
+            if service:
+                driver = webdriver.Chrome(service=service, options=chrome_options)
+            else:
+                driver = webdriver.Chrome(options=chrome_options)
+            logger.info("Navegador Chrome iniciado correctamente")
+            time.sleep(1)
+        except Exception as e:
+            logger.error(f"Error al iniciar Chrome: {e}")
+            raise
 
         intento_actual = 0
         logueado = False
 
+        logger.info(f"Navegando a {URL_WEBSIS}")
         driver.get(URL_WEBSIS)
 
         # Reintentar hasta lograr llegar a stud_main.asp
@@ -145,8 +182,15 @@ def abrir_navegador_umss(datos, codigos_inscripcion=None):
         return driver
 
     except Exception as e:
-        logger.error(f"Error crítico en abrir_navegador_umss: {e}")
-        return None
+        logger.error(f"Error critico en abrir_navegador_umss: {e}", exc_info=True)
+        if driver:
+            logger.info(
+                "Navegador creado pero con errores. Permanece abierto para uso manual."
+            )
+            return driver
+        else:
+            logger.error("No se pudo crear el navegador.")
+            return None
 
 
 def leer_ocr_api(img_bytes):

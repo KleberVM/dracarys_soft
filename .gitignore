@@ -4,3 +4,5 @@ captcha/*
 __pycache__/*
 Inscripcion.java
 motor_inscripcion.log
+test_*
+datos_estudiante.json

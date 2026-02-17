@@ -31,7 +31,7 @@ URL_INCREMENTAR = os.getenv("URL_INCREMENTAR")
 API_KEY = os.getenv("API_KEY")
 
 # Configuracion de Encriptacion
-LLAVE_MAESTRA = "EcoStylo"
+LLAVE_MAESTRA = os.getenv("LLAVE")
 ARCHIVO_DATOS = "datos_estudiante.json"
 
 
@@ -470,19 +470,52 @@ class AppInscripcion(ctk.CTk):
         """Lanza el motor de Selenium en un hilo para no congelar la ventana"""
         self.log_box.insert("end", "> Iniciando motor en segundo plano...\n")
 
-        if not hasattr(self, "datos_estudiante") or self.datos_estudiante is None:
-            self.accion_guardar_bd()
+        # Cambiar estado del boton a Procesando
+        self.btn_test.configure(
+            text="Procesando...", state="disabled", fg_color="#808080"
+        )
+
+        # Guardar datos antes de iniciar el motor
+        self.accion_guardar_bd()
+
+        # Programar timeout de 2 minutos para rehabilitar el boton
+        self.after(120000, self.restaurar_boton_chrome)
 
         # Lanzamos el motor en un hilo (Thread)
         hilo_motor = threading.Thread(target=self.ejecutar_motor_hilo)
         hilo_motor.daemon = True
         hilo_motor.start()
 
+    def restaurar_boton_chrome(self):
+        """Restaura el boton de Chrome a su estado original"""
+        if self.btn_test.cget("state") == "disabled":
+            self.btn_test.configure(
+                text="Probar Chrome", state="normal", fg_color="#E59110"
+            )
+            self.log_box.insert("end", "> Boton rehabilitado (timeout).\n")
+            self.log_box.see("end")
+
     def ejecutar_motor_hilo(self):
         """Esta funcion corre fuera del hilo principal"""
         try:
+            # Verificar que los datos esten listos
+            if not hasattr(self, "datos_estudiante") or not hasattr(
+                self, "codigos_inscripcion"
+            ):
+                self.after(
+                    0,
+                    lambda: self.log_box.insert(
+                        "end", "> Error: Datos no preparados correctamente.\n"
+                    ),
+                )
+                self.after(0, self.restaurar_boton_chrome)
+                return
+
             # Llamamos al motor externo
-            self.accion_guardar_bd()
+            self.after(
+                0,
+                lambda: self.log_box.insert("end", "> Abriendo navegador Chrome...\n"),
+            )
             driver = motor_inscripcion.abrir_navegador_umss(
                 self.datos_estudiante, self.codigos_inscripcion
             )
@@ -507,8 +540,13 @@ class AppInscripcion(ctk.CTk):
             error_msg = str(e)
             self.after(
                 0,
-                lambda: self.log_box.insert("end", f"> Error en motor: {error_msg}\n"),
+                lambda msg=error_msg: self.log_box.insert(
+                    "end", f"> Error en motor: {msg}\n"
+                ),
             )
+        finally:
+            # Siempre restaurar el boton al finalizar
+            self.after(0, self.restaurar_boton_chrome)
         self.after(0, lambda: self.log_box.see("end"))
 
     def accion_guardar_bd(self):
@@ -663,11 +701,23 @@ class AppInscripcion(ctk.CTk):
                 fila, placeholder_text="Nombre Materia", width=160
             )
         else:
-            # --- LÓGICA DE CACHE ---
+            # --- LOGICA DE BUSQUEDA EN TIEMPO REAL ---
             fac_actual = self.combo_facultad.get()
             materias_disponibles = self.cache_materias.get(fac_actual, ["No hay datos"])
+
+            # Crear ComboBox con autocompletado
             materia_input = ctk.CTkComboBox(
                 fila, values=materias_disponibles, width=160
+            )
+
+            # Habilitar escritura y busqueda en tiempo real
+            materia_input.configure(state="normal")
+            entry_interno = materia_input._entry
+            entry_interno.bind(
+                "<KeyRelease>",
+                lambda e, combo=materia_input, lista=materias_disponibles: (
+                    self.filtrar_materias(combo, lista)
+                ),
             )
 
         materia_input.pack(side="left", padx=2)
@@ -756,6 +806,24 @@ class AppInscripcion(ctk.CTk):
         }
 
         self.filas_materias.append(fila)
+
+    def filtrar_materias(self, combobox, lista_completa):
+        """Filtra las materias en tiempo real mientras el usuario escribe"""
+        texto_busqueda = combobox.get().upper()
+
+        if not texto_busqueda:
+            # Si no hay texto, mostrar todas las materias
+            combobox.configure(values=lista_completa)
+        else:
+            # Filtrar materias que contengan el texto
+            materias_filtradas = [
+                m for m in lista_completa if texto_busqueda in m.upper()
+            ]
+
+            if materias_filtradas:
+                combobox.configure(values=materias_filtradas)
+            else:
+                combobox.configure(values=["No se encontraron coincidencias"])
 
     def eliminar_fila_materia(self, frame):
         """Elimina la fila y cierra su driver si existe"""
