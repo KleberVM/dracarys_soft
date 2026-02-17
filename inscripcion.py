@@ -576,6 +576,8 @@ class AppInscripcion(ctk.CTk):
         self.log_box.insert(
             "end", f"\n> Captchas: {len(self.codigos_inscripcion)} detectados"
         )
+        num_materias = len(self.filas_materias)
+        self.log_box.insert("end", f"\n> Materias: {num_materias} guardadas")
         self.log_box.insert("end", f"\n> Datos guardados de forma segura")
         self.log_box.see("end")
 
@@ -584,10 +586,25 @@ class AppInscripcion(ctk.CTk):
 
     def guardar_datos_encriptados(self):
         """
-        Guarda los datos del estudiante y codigos de inscripcion encriptados
+        Guarda los datos del estudiante, codigos de inscripcion y materias encriptados
         """
         try:
-            # Crear estructura de datos
+            # Capturar materias de las filas existentes
+            materias_guardadas = []
+            for fila in self.filas_materias:
+                try:
+                    materia_info = {
+                        "modo": fila.controles["modo"].get(),
+                        "materia": fila.controles["materia"].get(),
+                        "modalidad": fila.controles["modalidad"].get(),
+                        "grupo": fila.controles["grupo"].get(),
+                        "practica": fila.controles["practica"].get(),
+                    }
+                    materias_guardadas.append(materia_info)
+                except:
+                    pass
+
+            # Crear estructura de datos completa
             datos_completos = {
                 "sis": self.datos_estudiante[0],
                 "password": self.datos_estudiante[1],
@@ -595,6 +612,7 @@ class AppInscripcion(ctk.CTk):
                 "mes": self.datos_estudiante[3],
                 "anio": self.datos_estudiante[4],
                 "codigos": self.codigos_inscripcion,
+                "materias": materias_guardadas,
             }
 
             # Convertir a JSON y encriptar
@@ -606,6 +624,7 @@ class AppInscripcion(ctk.CTk):
                 archivo.write(datos_encriptados)
 
             print(f"Datos guardados encriptados en {ARCHIVO_DATOS}")
+            print(f"Materias guardadas: {len(materias_guardadas)}")
 
         except Exception as e:
             print(f"Error al guardar datos encriptados: {e}")
@@ -658,6 +677,55 @@ class AppInscripcion(ctk.CTk):
                 if i < len(self.codigos_inputs):
                     self.codigos_inputs[i].delete(0, "end")
                     self.codigos_inputs[i].insert(0, codigo)
+
+            # Cargar materias si existen
+            if "materias" in datos_completos and datos_completos["materias"]:
+                # Limpiar filas existentes primero
+                for fila in self.filas_materias[:]:
+                    fila.destroy()
+                self.filas_materias.clear()
+
+                # Recrear filas con los datos guardados
+                for materia_info in datos_completos["materias"]:
+                    self.agregar_fila_materia()
+                    fila = self.filas_materias[-1]
+
+                    try:
+                        # Cargar modo (Inscribir/Cambiar)
+                        fila.controles["modo"].set(
+                            materia_info.get("modo", "Inscribir")
+                        )
+
+                        # Cargar materia
+                        if isinstance(fila.controles["materia"], ctk.CTkComboBox):
+                            fila.controles["materia"].set(
+                                materia_info.get("materia", "")
+                            )
+                        else:
+                            fila.controles["materia"].delete(0, "end")
+                            fila.controles["materia"].insert(
+                                0, materia_info.get("materia", "")
+                            )
+
+                        # Cargar modalidad (Normal/Mesa)
+                        fila.controles["modalidad"].set(
+                            materia_info.get("modalidad", "Normal")
+                        )
+
+                        # Cargar grupo teorico
+                        fila.controles["grupo"].delete(0, "end")
+                        fila.controles["grupo"].insert(0, materia_info.get("grupo", ""))
+
+                        # Cargar grupo practico
+                        fila.controles["practica"].delete(0, "end")
+                        fila.controles["practica"].insert(
+                            0, materia_info.get("practica", "")
+                        )
+                    except Exception as e:
+                        print(f"Error al cargar materia: {e}")
+
+                num_materias = len(datos_completos["materias"])
+                self.log_box.insert("end", f"> {num_materias} materias cargadas\n")
 
             self.log_box.insert("end", "> Datos cargados correctamente\n")
             self.log_box.see("end")
