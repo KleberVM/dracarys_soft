@@ -27,7 +27,9 @@ except singleton.SingleInstanceException:
 
 # Configuracion de Conexion
 URL_LOGIN = os.getenv("URL_LOGIN")
+URL_TOKEN = os.getenv("URL_TOKEN")
 URL_INCREMENTAR = os.getenv("URL_INCREMENTAR")
+URL_FACULTADES = os.getenv("URL_FACULTADES")
 API_KEY = os.getenv("API_KEY")
 
 # Configuracion de Encriptacion
@@ -172,7 +174,7 @@ class AppInscripcion(ctk.CTk):
 
     def procesar_respuesta_api(self, data, sis, headers):
         """Maneja el resultado final de la API en el hilo principal"""
-        self.peticion_activa = False  # Detiene el contador
+        self.peticion_activa = False
         self.btn_ingresar.configure(state="normal", text="Verificar Acceso")
 
         if data.get("success") and data.get("exists"):
@@ -183,14 +185,12 @@ class AppInscripcion(ctk.CTk):
                 )
                 return
 
-            # Guardar datos para el dashboard
             self.sis = user_data.get("sis")
             self.nromaterias = user_data.get("nromaterias")
             self.facultades = user_data.get("facultades")
             self.headers_api = headers
-            # Obtener materias de la facultad
-
             self.cache_materias = {}
+            self.es_token = False
 
             self.btn_ingresar.configure(state="disabled", text="Conectando...")
             self.lbl_status.configure(
@@ -198,8 +198,113 @@ class AppInscripcion(ctk.CTk):
             )
             self.cargar_datos_iniciales_y_avanzar(sis, headers)
         else:
-            self.lbl_status.configure(
-                text=data.get("message", "SIS no registrado"), text_color="red"
+            self.lbl_status.configure(text="Verificando token...", text_color="cyan")
+            hilo_token = threading.Thread(target=self.verificar_token, args=(sis,))
+            hilo_token.daemon = True
+            hilo_token.start()
+
+    def verificar_token(self, token):
+        """Verifica si el codigo ingresado es un token valido"""
+        try:
+            url_completa = f"{URL_TOKEN}{token}"
+            print(f"Verificando token en: {url_completa}")
+            headers = {"X-API-KEY": API_KEY, "Content-Type": "application/json"}
+            response = requests.get(url_completa, headers=headers, timeout=10)
+
+            print(f"Status code: {response.status_code}")
+
+            if response.status_code != 200:
+                print(f"Error: Respuesta no exitosa - {response.status_code}")
+                self.after(
+                    0,
+                    lambda: self.lbl_status.configure(
+                        text="Token no encontrado", text_color="red"
+                    ),
+                )
+                self.after(
+                    0,
+                    lambda: self.btn_ingresar.configure(
+                        state="normal", text="Verificar Acceso"
+                    ),
+                )
+                return
+
+            data = response.json()
+            print(f"Respuesta del servidor: {data}")
+            print(f"enabled: {data.get('enabled')} (tipo: {type(data.get('enabled'))})")
+            print(f"usos: {data.get('usos')} (tipo: {type(data.get('usos'))})")
+
+            enabled = data.get("enabled")
+            usos = data.get("usos", 0)
+
+            if enabled is True and usos > 0:
+                print("Token valido! Procediendo...")
+                self.token_usado = token
+                self.sis = "0"  # SIS ficticio numerico para evitar errores
+                self.nromaterias = 5
+                self.headers_api = {"X-API-KEY": API_KEY}
+                self.cache_materias = {}
+                self.es_token = True
+
+                # Obtener facultades desde la API
+                self.facultades = self.obtener_facultades_desde_api()
+
+                self.after(
+                    0,
+                    lambda u=usos: self.lbl_status.configure(
+                        text=f"Token valido. Usos restantes: {u}",
+                        text_color="green",
+                    ),
+                )
+                self.after(
+                    0,
+                    lambda: self.btn_ingresar.configure(
+                        state="disabled", text="Conectando..."
+                    ),
+                )
+                self.after(
+                    0,
+                    lambda t=token: self.cargar_datos_iniciales_y_avanzar(
+                        t, self.headers_api
+                    ),
+                )
+            else:
+                print(f"Token invalido - enabled: {enabled}, usos: {usos}")
+                if usos == 0:
+                    mensaje = "Token sin usos disponibles"
+                elif not enabled:
+                    mensaje = "Token deshabilitado"
+                else:
+                    mensaje = "Token no valido"
+
+                self.after(
+                    0,
+                    lambda m=mensaje: self.lbl_status.configure(
+                        text=m, text_color="red"
+                    ),
+                )
+                self.after(
+                    0,
+                    lambda: self.btn_ingresar.configure(
+                        state="normal", text="Verificar Acceso"
+                    ),
+                )
+        except Exception as e:
+            print(f"Excepcion al verificar token: {e}")
+            import traceback
+
+            traceback.print_exc()
+            self.after(
+                0,
+                lambda: self.lbl_status.configure(
+                    text=f"Error: {str(e)}", text_color="red"
+                ),
+            )
+            self.after(
+                0,
+                lambda: self.btn_ingresar.configure(
+                    state="normal", text="Verificar Acceso"
+                ),
             )
 
     def cargar_datos_iniciales_y_avanzar(self, sis, headers):
@@ -249,11 +354,58 @@ class AppInscripcion(ctk.CTk):
         self.btn_ingresar.configure(state="normal", text="Verificar Acceso")
         self.lbl_status.configure(text=mensaje, text_color="red")
 
+    def obtener_facultades_desde_api(self):
+        """Obtiene la lista de facultades desde la API"""
+        try:
+            print(f"Obteniendo facultades desde: {URL_FACULTADES}")
+            headers = {"X-API-KEY": API_KEY, "Content-Type": "application/json"}
+            response = requests.get(URL_FACULTADES, headers=headers, timeout=10)
+
+            print(f"Status code de facultades: {response.status_code}")
+
+            if response.status_code == 200:
+                data = response.json()
+                print(f"Respuesta completa de facultades: {data}")
+                print(f"Tipo de dato recibido: {type(data)}")
+
+                if isinstance(data, list):
+                    print(f"Es una lista con {len(data)} elementos")
+                    facultades = []
+                    for fac in data:
+                        nombre = fac.get("name", "")
+                        if nombre:
+                            facultades.append(nombre)
+                            print(f"Facultad agregada: {nombre}")
+
+                    print(f"Total facultades obtenidas: {len(facultades)}")
+                    print(f"Lista final de facultades: {facultades}")
+
+                    if len(facultades) > 0:
+                        return facultades
+                    else:
+                        print("Lista vacia, usando FCYT por defecto")
+                        return ["FCYT"]
+                else:
+                    print(f"No es una lista, es: {type(data)}")
+                    return ["FCYT"]
+
+            print(f"Error al obtener facultades, status: {response.status_code}")
+            return ["FCYT"]
+        except Exception as e:
+            print(f"Excepcion al obtener facultades: {e}")
+            import traceback
+
+            traceback.print_exc()
+            return ["FCYT"]
+
     def registrar_intento_en_nube(self, sis, headers):
         """Llama al endpoint de incrementar intentos cada vez que se inicia sesion"""
+        if hasattr(self, "es_token") and self.es_token:
+            print("> Token detectado. No se registra intento en la nube.")
+            return
+
         try:
             payload = {"sis": sis}
-            # Hacemos el POST al endpoint de incrementar que creamos en Django
             res = requests.post(
                 URL_INCREMENTAR, headers=headers, json=payload, timeout=5
             )
@@ -308,10 +460,15 @@ class AppInscripcion(ctk.CTk):
             text_color="#3B8ED0",
         ).pack(anchor="w", pady=5)
 
-        # SIS Bloqueado (readonly)
+        # SIS (Bloqueado si es usuario, habilitado si es token)
         self.entry_sis = ctk.CTkEntry(self.col_datos, placeholder_text="Codigo SIS")
-        self.entry_sis.insert(0, self.sis)  # Insertamos el SIS guardado
-        self.entry_sis.configure(state="disabled")  # Bloqueamos el input
+        if hasattr(self, "es_token") and self.es_token:
+            # Si es token, campo habilitado y vacio para que usuario ingrese su SIS
+            self.entry_sis.configure(state="normal")
+        else:
+            # Si es usuario normal, mostrar SIS y bloquear
+            self.entry_sis.insert(0, self.sis)
+            self.entry_sis.configure(state="disabled")
         self.entry_sis.pack(fill="x", pady=5)
 
         self.entry_pass = ctk.CTkEntry(
@@ -560,8 +717,24 @@ class AppInscripcion(ctk.CTk):
         mes = self.combo_mes.get()
         anio = self.combo_anio.get()
 
-        # 2. Array de Informacion del Estudiante (Sin Facultad)
-        self.datos_estudiante = [self.sis, password_websis, dia, mes, anio]
+        # 2. Obtener SIS del campo (si es token, usuario debe haberlo ingresado)
+        sis_ingresado = (
+            self.entry_sis.get()
+            if hasattr(self, "es_token") and self.es_token
+            else self.sis
+        )
+
+        # Validar que el SIS sea numerico cuando es token
+        if hasattr(self, "es_token") and self.es_token:
+            if not sis_ingresado or not sis_ingresado.isdigit():
+                self.log_box.insert(
+                    "end", "\n> ERROR: El codigo SIS debe ser numerico\n"
+                )
+                self.log_box.see("end")
+                return
+
+        # 3. Array de Informacion del Estudiante (Sin Facultad)
+        self.datos_estudiante = [sis_ingresado, password_websis, dia, mes, anio]
 
         # 3. Array de Codigos de Inscripcion (Captcha)
         self.codigos_inscripcion = [entry.get() for entry in self.codigos_inputs]

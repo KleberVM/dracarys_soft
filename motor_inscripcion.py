@@ -257,7 +257,7 @@ def iniciar_fase2_inscripcion(driver, datos_materia, codigos_inscripcion):
 
         apertura = False
         intentos_apertura = 0
-        max_intentos_apertura = 20  # Aumentamos intentos pero con esperas inteligentes
+        max_intentos_apertura = 50  # Aumentamos intentos pero con esperas inteligentes
 
         while not apertura and intentos_apertura < max_intentos_apertura:
             intentos_apertura += 1
