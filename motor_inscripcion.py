@@ -193,6 +193,90 @@ def abrir_navegador_umss(datos, codigos_inscripcion=None):
             return None
 
 
+def verificar_necesita_relogin(driver):
+    """Verifica si el sistema nos boto a la pagina de login"""
+    try:
+        current_url = driver.current_url
+        if "serv_estudiantes.asp" in current_url:
+            logger.warning("Sistema nos boto a la pagina de login")
+            return True
+        return False
+    except Exception as e:
+        logger.error(f"Error al verificar URL: {e}")
+        return False
+
+
+def verificar_elementos_pagina(driver, elementos_requeridos):
+    """Verifica que los elementos necesarios existan en la pagina"""
+    try:
+        for elemento_id in elementos_requeridos:
+            try:
+                driver.find_element(By.ID, elemento_id)
+            except NoSuchElementException:
+                logger.warning(f"Elemento '{elemento_id}' no encontrado en la pagina")
+                return False
+        return True
+    except Exception as e:
+        logger.error(f"Error al verificar elementos: {e}")
+        return False
+
+
+def realizar_login_completo(driver, datos):
+    """Realiza el proceso completo de login con OCR"""
+    try:
+        logger.info("Realizando login completo...")
+
+        # Navegar a la pagina de login
+        driver.get(URL_WEBSIS)
+        time.sleep(2)
+
+        wait = WebDriverWait(driver, 10)
+
+        # Llenar SIS
+        sis_input = wait.until(EC.element_to_be_clickable((By.ID, "idCuenta")))
+        sis_input.clear()
+        sis_input.send_keys(datos[0])
+
+        # Llenar contraseña
+        pass_input = driver.find_element(By.ID, "idContrasena")
+        pass_input.clear()
+        pass_input.send_keys(datos[1])
+
+        # Llenar fecha
+        Select(driver.find_element(By.ID, "idDia")).select_by_value(datos[2])
+        Select(driver.find_element(By.ID, "idMes")).select_by_value(datos[3])
+        Select(driver.find_element(By.ID, "idAnio")).select_by_value(datos[4])
+
+        # Capturar y resolver captcha
+        captcha_element = wait.until(
+            EC.visibility_of_element_located((By.XPATH, "//img[@alt='imagen']"))
+        )
+        img_bytes = captcha_element.screenshot_as_png
+        codigo_ocr = leer_ocr_api(img_bytes)
+        logger.info(f"OCR detecto: {codigo_ocr}")
+
+        # Llenar captcha
+        input_captcha = driver.find_element(By.ID, "idCodigo")
+        input_captcha.clear()
+        input_captcha.send_keys(codigo_ocr)
+
+        # Enviar formulario
+        driver.find_element(By.ID, "idBtnSubmit").click()
+        time.sleep(3)
+
+        # Verificar si llego a stud_main.asp
+        if "stud_main.asp" in driver.current_url:
+            logger.info("Login exitoso!")
+            return True
+        else:
+            logger.warning(f"Login no exitoso. URL actual: {driver.current_url}")
+            return False
+
+    except Exception as e:
+        logger.error(f"Error en realizar_login_completo: {e}")
+        return False
+
+
 def leer_ocr_api(img_bytes):
     try:
         url = "https://api.easyocr.org/ocr"
@@ -236,28 +320,43 @@ def iniciar_fase1_manual(datos):
         raise e
 
 
-def iniciar_fase2_inscripcion(driver, datos_materia, codigos_inscripcion):
+def iniciar_fase2_inscripcion(
+    driver, datos_materia, codigos_inscripcion, datos_login=None
+):
     """
     Fase 2 completa: Login final -> Manejo de Códigos -> Inscripción de Materia
     Incluye bucle de reintento para esperar la apertura del sistema.
+    datos_login: [SIS, Pass, Dia, Mes, Anio] - para re-login si es necesario
     """
     try:
         logger.info(f"Iniciando Fase 2 para: {datos_materia['materia']}")
 
-        # 1. Verificar si estamos en la pantalla de login y hacer click si es necesario
+        # 1. Verificar si nos botaron al login y necesitamos re-loguearnos
+        if verificar_necesita_relogin(driver):
+            logger.warning("Sistema nos boto al login. Re-autenticando...")
+            if datos_login:
+                if not realizar_login_completo(driver, datos_login):
+                    logger.error("Re-login fallo. Abortando Fase 2.")
+                    return False
+                logger.info("Re-login exitoso. Continuando...")
+            else:
+                logger.error("No hay datos de login para re-autenticar")
+                return False
+
+        # 2. Verificar si estamos en la pantalla de login y hacer click si es necesario
         try:
             if "serv_estudiantes.asp" in driver.current_url:
                 btn_login = driver.find_element(By.ID, "idBtnSubmit")
                 if btn_login.is_enabled():
                     btn_login.click()
                     logger.info("Click en 'Ingresar' realizado.")
-                    time.sleep(1)  # Dar tiempo al navegador para enviar el POST
+                    time.sleep(1)
         except Exception:
-            pass  # Puede que el usuario ya haya hecho click o cambiado de página
+            pass
 
         apertura = False
         intentos_apertura = 0
-        max_intentos_apertura = 50  # Aumentamos intentos pero con esperas inteligentes
+        max_intentos_apertura = 1000
 
         while not apertura and intentos_apertura < max_intentos_apertura:
             intentos_apertura += 1
@@ -272,44 +371,63 @@ def iniciar_fase2_inscripcion(driver, datos_materia, codigos_inscripcion):
                     f"Estado Fase 2 (Intento {intentos_apertura}): {current_url}"
                 )
 
-                # CASO 1: Seguimos en Login
+                # CASO 1: Seguimos en Login - Re-autenticar
                 if "serv_estudiantes.asp" in current_url:
-                    # Verificar si hay mensaje de error (captcha incorrecto)
-                    if "incorrecto" in driver.page_source.lower():
-                        logger.error("Captcha incorrecto detectado. Abortando Fase 2.")
-                        return False
-
-                    # Si llevamos varios intentos en login sin cambio, forzamos ir a códigos
-                    if intentos_apertura > 5:
-                        logger.warning(
-                            "Login estancado. Intentando forzar navegación a Códigos..."
-                        )
-                        driver.get(URL_CODIGOS)
+                    logger.warning("Sistema nos regreso al login. Re-autenticando...")
+                    if datos_login:
+                        if realizar_login_completo(driver, datos_login):
+                            logger.info("Re-login exitoso. Continuando...")
+                            continue
+                        else:
+                            logger.error("Re-login fallo. Reintentando...")
+                            time.sleep(2)
                     else:
-                        # Esperar pasivamente a que el servidor responda
-                        time.sleep(2)
+                        logger.error("No hay datos de login disponibles")
+                        return False
 
                 # CASO 2: Pantalla de Códigos (Captcha de texto)
                 elif "loginInscripcion" in current_url:
+                    # Verificar que los elementos existan
+                    elementos_codigos = ["idInput1", "idInput2", "idBtnSubmit"]
+                    if not verificar_elementos_pagina(driver, elementos_codigos):
+                        logger.warning("Elementos no encontrados. Recargando pagina...")
+                        driver.refresh()
+                        time.sleep(2)
+                        continue
+
                     logger.info("Pantalla de códigos detectada. Intentando resolver...")
                     if manejar_codigos_inscripcion(driver, codigos_inscripcion):
-                        # Si los códigos se enviaron bien, esperar redirección
                         time.sleep(1)
                     else:
-                        # Si falló (ej: no encontró inputs), esperar y reintentar
+                        logger.warning("No se pudieron manejar codigos. Recargando...")
+                        driver.refresh()
                         time.sleep(2)
 
                 # CASO 3: Adición de Materias (Oferta)
                 elif "AnadirMaterias" in current_url:
-                    logger.info("Sistema abierto (Oferta). Procediendo.")
-                    apertura = True
-                    break
+                    # Verificar que la pagina tenga contenido valido
+                    try:
+                        driver.find_element(By.XPATH, "//table")
+                        logger.info("Sistema abierto (Oferta). Procediendo.")
+                        apertura = True
+                        break
+                    except NoSuchElementException:
+                        logger.warning("Pagina sin contenido. Recargando...")
+                        driver.refresh()
+                        time.sleep(2)
 
                 # CASO 4: Materias Inscritas
                 elif "inscripcion" in current_url:
-                    logger.info("Sistema abierto (Inscritas). Procediendo.")
-                    apertura = True
-                    break
+                    # Verificar que la pagina tenga contenido valido
+                    try:
+                        driver.find_element(By.XPATH, "//table")
+                        logger.info("Sistema abierto (Inscritas). Procediendo.")
+                        apertura = True
+                        break
+                    except NoSuchElementException:
+                        logger.warning("Pagina sin contenido. Recargando...")
+                        driver.refresh()
+                        time.sleep(2)
 
                 # CASO 5: Otra URL o Error
                 else:
@@ -419,11 +537,38 @@ def manejar_codigos_inscripcion(driver, codigos):
         return False
 
 
-def procesar_inscripcion_materia(driver, datos):
+def procesar_inscripcion_materia(driver, datos, datos_login=None):
     """Busca la materia en oferta e inscribe"""
     try:
+        # Verificar si necesitamos re-login antes de procesar
+        if verificar_necesita_relogin(driver):
+            logger.warning("Re-login necesario antes de inscribir materia")
+            if datos_login and realizar_login_completo(driver, datos_login):
+                logger.info("Re-login exitoso")
+            else:
+                logger.error("Re-login fallo")
+                return False
+
         driver.get(URL_OFERTA)
         wait = WebDriverWait(driver, 10)
+
+        # Verificar que la pagina cargo correctamente
+        intentos_carga = 0
+        while intentos_carga < 3:
+            try:
+                tabla = wait.until(
+                    EC.presence_of_element_located((By.XPATH, "//table"))
+                )
+                break
+            except TimeoutException:
+                logger.warning("Tabla no encontrada. Recargando pagina...")
+                driver.refresh()
+                time.sleep(2)
+                intentos_carga += 1
+
+        if intentos_carga >= 3:
+            logger.error("No se pudo cargar la pagina de oferta correctamente")
+            return False
 
         # Buscar la fila de la materia
         materia_nombre = datos["materia"].upper()
@@ -466,11 +611,37 @@ def procesar_inscripcion_materia(driver, datos):
         return False
 
 
-def procesar_cambio_grupo(driver, datos):
+def procesar_cambio_grupo(driver, datos, datos_login=None):
     """Busca la materia inscrita y cambia el grupo"""
     try:
+        # Verificar si necesitamos re-login
+        if verificar_necesita_relogin(driver):
+            logger.warning("Re-login necesario antes de cambiar grupo")
+            if datos_login and realizar_login_completo(driver, datos_login):
+                logger.info("Re-login exitoso")
+            else:
+                logger.error("Re-login fallo")
+                return False
+
         if "inscripcion" not in driver.current_url:
             driver.get(URL_INSCRITAS)
+
+        # Verificar que la pagina cargo correctamente
+        intentos_carga = 0
+        while intentos_carga < 3:
+            try:
+                wait = WebDriverWait(driver, 10)
+                wait.until(EC.presence_of_element_located((By.XPATH, "//table")))
+                break
+            except TimeoutException:
+                logger.warning("Tabla no encontrada. Recargando pagina...")
+                driver.refresh()
+                time.sleep(2)
+                intentos_carga += 1
+
+        if intentos_carga >= 3:
+            logger.error("No se pudo cargar la pagina de inscritas correctamente")
+            return False
 
         wait = WebDriverWait(driver, 10)
 

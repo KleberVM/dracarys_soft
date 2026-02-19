@@ -26,15 +26,17 @@ except singleton.SingleInstanceException:
     sys.exit()
 
 # Configuracion de Conexion
-URL_LOGIN = os.getenv("URL_LOGIN")
-URL_TOKEN = os.getenv("URL_TOKEN")
-URL_INCREMENTAR = os.getenv("URL_INCREMENTAR")
-URL_FACULTADES = os.getenv("URL_FACULTADES")
-API_KEY = os.getenv("API_KEY")
+URL_LOGIN = "https://dracarys.onrender.com/usuarios/buscar/json/"
+URL_TOKEN = "https://dracarys.onrender.com/tokens/"
+URL_INCREMENTAR = "https://dracarys.onrender.com/usuarios/incrementar/"
+URL_FACULTADES = "https://dracarys.onrender.com/facultades"
+API_KEY = "dracarys-secret-key-2026-xYz-99"
 
 # Configuracion de Encriptacion
-LLAVE_MAESTRA = os.getenv("LLAVE")
+LLAVE_MAESTRA = "EcoStylo"
 ARCHIVO_DATOS = "datos_estudiante.json"
+
+MATERIAS_POR_NOMBRE = "https://dracarys.onrender.com/materias/por-nombre/"
 
 
 # Generar clave Fernet desde la llave maestra
@@ -432,12 +434,12 @@ class AppInscripcion(ctk.CTk):
         self.main_view.pack(fill="both", expand=True)
 
         # TiTULO PRINCIPAL
-        self.lbl_main = ctk.CTkLabel(
-            self.main_view,
-            text="Panel de Control - Inscripcion 2026",
-            font=("Roboto", 22, "bold"),
-        )
-        self.lbl_main.pack(pady=(15, 10))
+        # self.lbl_main = ctk.CTkLabel(
+        #     self.main_view,
+        #     text="Panel de Control - Inscripcion 2026",
+        #     font=("Roboto", 22, "bold"),
+        # )
+        # self.lbl_main.pack(pady=(15, 10))
 
         # ============================================================
         # SECCIoN SUPERIOR: 3 COLUMNAS
@@ -566,15 +568,6 @@ class AppInscripcion(ctk.CTk):
             command=self.accion_guardar_bd,
         )
         self.btn_guardar.pack(fill="x", pady=5)
-
-        self.var_manual = ctk.BooleanVar(value=False)
-        self.switch_manual = ctk.CTkSwitch(
-            self.col_tech,
-            text="Modo Manual",
-            variable=self.var_manual,
-            command=self.actualizar_modo_materias,
-        )
-        self.switch_manual.pack(pady=15, anchor="w")
 
         self.log_box = ctk.CTkTextbox(
             self.col_tech, height=120, text_color="green", font=("Consolas", 11)
@@ -911,13 +904,8 @@ class AppInscripcion(ctk.CTk):
             return None
 
     def actualizar_modo_materias(self):
-        """Redibuja dinAmicamente las materias al cambiar el switch manual"""
-        es_manual = self.var_manual.get()
-        self.log_box.insert(
-            "end", f"> Modo Manual: {'Activado' if es_manual else 'Desactivado'}\n"
-        )
-
-        # Limpiamos el scroll y reiniciamos las filas para evitar conflictos de widgets
+        """Redibuja las materias al cambiar facultad"""
+        # Limpiamos el scroll y reiniciamos las filas
         for fila in self.filas_materias:
             fila.destroy()
         self.filas_materias.clear()
@@ -937,29 +925,22 @@ class AppInscripcion(ctk.CTk):
         combo_modo = ctk.CTkComboBox(fila, values=["Inscribir", "Cambiar"], width=90)
         combo_modo.pack(side="left", padx=2)
 
-        if self.var_manual.get():
-            materia_input = ctk.CTkEntry(
-                fila, placeholder_text="Nombre Materia", width=160
-            )
-        else:
-            # --- LOGICA DE BUSQUEDA EN TIEMPO REAL ---
-            fac_actual = self.combo_facultad.get()
-            materias_disponibles = self.cache_materias.get(fac_actual, ["No hay datos"])
+        # --- LOGICA DE BUSQUEDA EN TIEMPO REAL ---
+        fac_actual = self.combo_facultad.get()
+        materias_disponibles = self.cache_materias.get(fac_actual, ["No hay datos"])
 
-            # Crear ComboBox con autocompletado
-            materia_input = ctk.CTkComboBox(
-                fila, values=materias_disponibles, width=160
-            )
+        # Crear ComboBox con autocompletado
+        materia_input = ctk.CTkComboBox(fila, values=materias_disponibles, width=160)
 
-            # Habilitar escritura y busqueda en tiempo real
-            materia_input.configure(state="normal")
-            entry_interno = materia_input._entry
-            entry_interno.bind(
-                "<KeyRelease>",
-                lambda e, combo=materia_input, lista=materias_disponibles: (
-                    self.filtrar_materias(combo, lista)
-                ),
-            )
+        # Habilitar escritura y busqueda en tiempo real
+        materia_input.configure(state="normal")
+        entry_interno = materia_input._entry
+        entry_interno.bind(
+            "<KeyRelease>",
+            lambda e, combo=materia_input, lista=materias_disponibles: (
+                self.filtrar_materias(combo, lista)
+            ),
+        )
 
         materia_input.pack(side="left", padx=2)
 
@@ -979,6 +960,7 @@ class AppInscripcion(ctk.CTk):
             text="Llenar",
             width=55,
             fg_color="#1F6AA5",
+            state="disabled",
             command=lambda f=fila: self.ejecutar_fase1_fila(f),
         )
         btn_m_fill.pack(side="left", padx=2)
@@ -1092,7 +1074,7 @@ class AppInscripcion(ctk.CTk):
         """Consulta la API y devuelve la lista de nombres ordenada"""
         import requests
 
-        url = os.getenv("URL_MATERIAS_POR_NOMBRE")
+        url = MATERIAS - POR - NOMBRE
         try:
             params = {"nombre": nombre_facultad}
             response = requests.get(url, headers=headers, params=params, timeout=10)
