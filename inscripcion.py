@@ -1074,7 +1074,7 @@ class AppInscripcion(ctk.CTk):
         """Consulta la API y devuelve la lista de nombres ordenada"""
         import requests
 
-        url = MATERIAS - POR - NOMBRE
+        url = MATERIAS_POR_NOMBRE
         try:
             params = {"nombre": nombre_facultad}
             response = requests.get(url, headers=headers, params=params, timeout=10)
